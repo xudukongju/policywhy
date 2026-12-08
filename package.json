@@ -1,0 +1,50 @@
+{
+  "name": "policywhy",
+  "version": "0.1.0",
+  "description": "Read-only permission & hook explainer, silent-trap auditor, sandboxed hook dry-runner, and cross-agent policy report generator for Claude Code, Codex CLI, and Cursor.",
+  "type": "module",
+  "license": "MIT",
+  "author": "xudukongju",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xudukongju/policywhy.git"
+  },
+  "homepage": "https://github.com/xudukongju/policywhy#readme",
+  "bugs": {
+    "url": "https://github.com/xudukongju/policywhy/issues"
+  },
+  "keywords": [
+    "claude-code",
+    "codex",
+    "cursor",
+    "ai-coding",
+    "permissions",
+    "hooks",
+    "security",
+    "audit",
+    "cli",
+    "developer-tools"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "policywhy": "bin/policywhy.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "LICENSE",
+    "SECURITY.md",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "scripts": {
+    "start": "node ./bin/policywhy.mjs ui",
+    "test": "node --test",
+    "smoke": "node ./bin/policywhy.mjs --help"
+  }
+}

@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>policywhy — Local Permission &amp; Hook Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18' fill='none'%3E%3Crect x='1.5' y='1.5' width='15' height='15' rx='3.5' fill='%23FFFFFF' stroke='%2314171A' stroke-width='1.5'/%3E%3Cpath d='M5.5 6.25H12.5M5.5 9.25H10.25M5.5 12.25H8.5' stroke='%2314171A' stroke-width='1.5' stroke-linecap='round'/%3E%3Ccircle cx='12.5' cy='11.75' r='1.5' fill='%231D4ED8'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar" role="banner">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <a class="brand" href="#audit" id="brand-home" aria-label="policywhy home">
+          <svg class="brand-mark" width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="15" height="15" rx="3.5" stroke="currentColor" stroke-width="1.5" />
+            <path d="M5.5 6.25H12.5M5.5 9.25H10.25M5.5 12.25H8.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            <circle cx="12.5" cy="11.75" r="1.5" fill="#1D4ED8" />
+          </svg>
+          <span class="brand-name">policywhy</span>
+          <span class="brand-version" id="app-version">v0.1.0</span>
+        </a>
+        <div class="workspace-meta" id="workspace-meta" aria-live="polite">
+          <span class="workspace-name" id="workspace-name">Loading workspace...</span>
+          <span class="mode-badge" id="workspace-mode" hidden></span>
+        </div>
+      </div>
+
+      <nav class="tab-nav" role="tablist" aria-label="Workbench views">
+        <button class="tab-btn is-active" type="button" role="tab" id="tab-audit" aria-selected="true" aria-controls="panel-audit" data-tab="audit">
+          Audit &amp; Matrix
+        </button>
+        <button class="tab-btn" type="button" role="tab" id="tab-why" aria-selected="false" aria-controls="panel-why" data-tab="why">
+          Why Simulator
+        </button>
+        <button class="tab-btn" type="button" role="tab" id="tab-hooks" aria-selected="false" aria-controls="panel-hooks" data-tab="hooks">
+          Hook Dry-Run
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="btn btn-ghost" type="button" id="refresh-btn" title="Re-scan policy files on disk">
+          Rescan
+        </button>
+        <button class="btn btn-secondary" type="button" id="export-btn">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 2.25V10.25M8 10.25L4.75 7M8 10.25L11.25 7M2.75 12.75H13.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Export HTML</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workbench" id="main-content">
+    <div class="banner banner-error" id="global-error" role="alert" hidden></div>
+
+    <!-- VIEW 1: AUDIT & MATRIX -->
+    <section class="view-panel" id="panel-audit" role="tabpanel" aria-labelledby="tab-audit">
+      <div class="kpi-strip" id="kpi-strip" aria-label="Audit summary metrics">
+        <div class="kpi-cell">
+          <span class="kpi-label">Silent Traps</span>
+          <span class="kpi-value" id="kpi-traps">--</span>
+          <span class="kpi-sub" id="kpi-traps-sub">Scanning policies</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-label">Cross-Agent Gaps</span>
+          <span class="kpi-value" id="kpi-gaps">--</span>
+          <span class="kpi-sub" id="kpi-gaps-sub">High-risk probe drift</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-label">Loaded Layers</span>
+          <span class="kpi-value" id="kpi-layers">--</span>
+          <span class="kpi-sub" id="kpi-layers-sub">Across 3 agents</span>
+        </div>
+        <div class="kpi-cell">
+          <span class="kpi-label">Registered Hooks</span>
+          <span class="kpi-value" id="kpi-hooks">--</span>
+          <span class="kpi-sub" id="kpi-hooks-sub">Claude Code &amp; Cursor</span>
+        </div>
+      </div>
+
+      <section class="section-block" aria-labelledby="matrix-heading">
+        <div class="section-header">
+          <div class="section-title-group">
+            <h1 class="section-title" id="matrix-heading">Cross-Agent Protection Matrix</h1>
+            <span class="section-meta" id="matrix-subtitle">High-risk probes across Claude Code, Codex CLI, and Cursor</span>
+          </div>
+          <span class="section-hint">Select any row to trace in Why Simulator</span>
+        </div>
+        <div class="surface">
+          <div class="table-scroll">
+            <table class="data-table matrix-table">
+              <thead>
+                <tr>
+                  <th scope="col" class="col-probe">Probe Action</th>
+                  <th scope="col" class="col-agent">Claude Code</th>
+                  <th scope="col" class="col-agent">Codex CLI</th>
+                  <th scope="col" class="col-agent">Cursor</th>
+                  <th scope="col" class="col-status">Status</th>
+                </tr>
+              </thead>
+              <tbody id="matrix-tbody">
+                <tr>
+                  <td colspan="5" class="empty-cell">Loading cross-agent matrix...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="section-block" aria-labelledby="traps-heading">
+        <div class="section-header">
+          <div class="section-title-group">
+            <h2 class="section-title" id="traps-heading">Silent Traps</h2>
+            <span class="section-meta" id="traps-subtitle">Exact file:line diagnostics</span>
+          </div>
+          <div class="filter-group" id="severity-filters" role="group" aria-label="Filter traps by severity">
+            <button class="filter-btn is-active" type="button" data-severity="all">All</button>
+            <button class="filter-btn" type="button" data-severity="critical">Critical</button>
+            <button class="filter-btn" type="button" data-severity="high">High</button>
+            <button class="filter-btn" type="button" data-severity="medium">Medium</button>
+          </div>
+        </div>
+        <div class="surface">
+          <div class="trap-list" id="trap-list">
+            <div class="empty-state">Loading silent traps...</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section-block" aria-labelledby="layers-heading">
+        <details class="surface layers-disclosure" id="layers-disclosure">
+          <summary class="layers-summary">
+            <div class="layers-summary-left">
+              <svg class="chevron-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span class="layers-summary-title" id="layers-heading">Config Layers</span>
+              <span class="layers-summary-meta" id="layers-summary-meta">Loading...</span>
+            </div>
+            <div class="layers-summary-right" id="layers-summary-badges"></div>
+          </summary>
+          <div class="table-scroll layers-body">
+            <table class="data-table layers-table">
+              <thead>
+                <tr>
+                  <th scope="col">Agent</th>
+                  <th scope="col">Layer</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Inventory</th>
+                  <th scope="col">File Path</th>
+                </tr>
+              </thead>
+              <tbody id="layers-tbody"></tbody>
+            </table>
+          </div>
+        </details>
+      </section>
+    </section>
+
+    <!-- VIEW 2: WHY SIMULATOR -->
+    <section class="view-panel" id="panel-why" role="tabpanel" aria-labelledby="tab-why" hidden>
+      <div class="why-command-shell">
+        <div class="why-heading-row">
+          <h1 class="section-title">Why Simulator</h1>
+          <span class="section-meta">Trace effective permissions across all three agents at exact file:line</span>
+        </div>
+
+        <form class="why-form" id="why-form" autocomplete="off">
+          <label class="sr-only" for="why-input">Action to trace</label>
+          <div class="command-input-wrap">
+            <span class="command-prompt" aria-hidden="true">$</span>
+            <input
+              id="why-input"
+              class="command-input"
+              type="text"
+              value="Write(.env)"
+              placeholder="Write(.env) · Bash(git push --force origin main) · mcp__github__create_issue"
+              spellcheck="false"
+            />
+          </div>
+          <button class="btn btn-primary" type="submit" id="why-submit">Trace Action</button>
+        </form>
+
+        <div class="preset-chips" id="why-presets" role="group" aria-label="Quick test actions">
+          <button class="chip-btn" type="button" data-action="Write(.env)">Write(.env)</button>
+          <button class="chip-btn" type="button" data-action="Read(./.env.local)">Read(./.env.local)</button>
+          <button class="chip-btn" type="button" data-action="Edit(src/app.js)">Edit(src/app.js)</button>
+          <button class="chip-btn" type="button" data-action="Bash(git push --force origin main)">Bash(git push --force origin main)</button>
+          <button class="chip-btn" type="button" data-action="Bash(rm -rf /)">Bash(rm -rf /)</button>
+          <button class="chip-btn" type="button" data-action="mcp__github__create_issue">mcp__github__create_issue</button>
+        </div>
+      </div>
+
+      <div class="why-status-bar" id="why-status-bar" hidden></div>
+      <div class="banner banner-error" id="why-error" role="alert" hidden></div>
+
+      <div class="why-grid" id="why-grid" aria-live="polite">
+        <div class="empty-state">Enter an action above or select a preset to trace effective rules.</div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: HOOK DRY-RUN -->
+    <section class="view-panel" id="panel-hooks" role="tabpanel" aria-labelledby="tab-hooks" hidden>
+      <div class="section-header">
+        <div class="section-title-group">
+          <h1 class="section-title">Hook Dry-Run Sandbox</h1>
+          <span class="section-meta" id="hooks-subtitle">Execute registered hooks against editable stdin payloads in an isolated environment</span>
+        </div>
+      </div>
+
+      <div class="hooks-layout">
+        <aside class="surface hooks-sidebar" aria-label="Discovered hooks">
+          <div class="panel-subheader">
+            <span class="panel-subheader-title">Registered Hooks</span>
+            <span class="panel-subheader-count" id="hooks-list-count">0</span>
+          </div>
+          <div class="hooks-list" id="hooks-list">
+            <div class="empty-state">No hooks discovered.</div>
+          </div>
+        </aside>
+
+        <div class="hooks-workspace">
+          <div class="surface hook-runner-card" id="hook-runner-card">
+            <div class="hook-selected-header" id="hook-selected-header">
+              <div class="empty-state">Select a registered hook to inspect and dry-run.</div>
+            </div>
+
+            <div class="hook-editor-section" id="hook-editor-section" hidden>
+              <div class="editor-toolbar">
+                <label class="editor-label" for="hook-payload-input">Stdin JSON Payload</label>
+                <button class="btn btn-text" type="button" id="hook-reset-payload">Reset Default</button>
+              </div>
+              <textarea
+                id="hook-payload-input"
+                class="code-textarea"
+                rows="7"
+                spellcheck="false"
+                aria-describedby="hook-payload-error"
+              ></textarea>
+              <div class="inline-error" id="hook-payload-error" role="alert" hidden></div>
+
+              <div class="hook-run-bar">
+                <span class="safety-note">Runs locally in scrubbed env (secrets stripped, dry-run cap 15s)</span>
+                <button class="btn btn-primary" type="button" id="hook-run-btn">Run Hook in Sandbox</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="banner banner-error" id="hook-run-error" role="alert" hidden></div>
+
+          <div class="surface hook-result-card" id="hook-result-card" hidden aria-live="polite">
+            <div class="hook-result-metrics" id="hook-result-metrics"></div>
+            <div class="hook-semantics" id="hook-result-semantics"></div>
+            <div class="truncation-meter" id="hook-truncation-meter"></div>
+            <div class="hook-alerts" id="hook-result-alerts" hidden></div>
+            <div class="hook-env-receipt" id="hook-env-receipt"></div>
+
+            <div class="stream-panel">
+              <div class="stream-tabs" role="tablist" aria-label="Hook output streams">
+                <button class="stream-tab is-active" type="button" role="tab" id="stream-tab-stdout" aria-selected="true" data-stream="stdout">
+                  stdout
+                </button>
+                <button class="stream-tab" type="button" role="tab" id="stream-tab-stderr" aria-selected="false" data-stream="stderr">
+                  stderr
+                </button>
+              </div>
+              <pre class="stream-output" id="hook-stream-output"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

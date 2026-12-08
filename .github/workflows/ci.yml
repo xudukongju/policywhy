@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node-version: [20, 22]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run test suite
+        run: npm test
+
+      - name: CLI smoke checks
+        run: |
+          node ./bin/policywhy.mjs --version
+          node ./bin/policywhy.mjs --help
+          node ./bin/policywhy.mjs audit --demo --json > /dev/null
+          node ./bin/policywhy.mjs why "Write(.env)" --demo --json > /dev/null
+          node ./bin/policywhy.mjs report --demo --out ./ci-report.html
+          test -s ./ci-report.html
+          rm -f ./ci-report.html
+        shell: bash
