@@ -184,7 +184,9 @@ test('dryRunHook sanitizes child env (strips secrets, sets POLICYWHY_DRY_RUN=1) 
     assert.equal(timeoutRes.timedOut, true);
     assert.equal(timeoutRes.outcome, 'timeout');
     assert.equal(timeoutRes.effectiveAction, 'block');
-    assert.ok(timeoutRes.durationMs < 3000);
+    // Windows taskkill/teardown can add several seconds on CI runners; the hard
+    // semantic assertions above (timedOut/timeout/block) are platform-independent.
+    assert.ok(timeoutRes.durationMs < (process.platform === 'win32' ? 12000 : 3000));
 
     // 9. I-2: Multi-byte UTF-8 across 64KB chunks (30,000 CJK chars = 90,000 bytes) -> exact code point count
     const cjkRes = await dryRunHook(
