@@ -300,7 +300,7 @@ test('Codex loader enforces trust_level="trusted" gate (exact & parent ancestor)
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
 
-[projects."${parentTrusted}"]
+[projects."${parentTrusted.replace(/\\/g, '\\\\')}"]
 trust_level = "trusted"
 `);
 

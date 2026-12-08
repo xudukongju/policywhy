@@ -328,7 +328,7 @@ console.log(JSON.stringify({ permission: "allow" }));
 approval_policy = "on-request"
 sandbox_mode = "workspace-write"
 
-[projects."${codexOnlyProj}"]
+[projects."${codexOnlyProj.replace(/\\/g, '\\\\')}"]
 trust_level = "trusted"
 `);
     fs.writeFileSync(path.join(codexOnlyProj, '.codex', 'config.toml'), `

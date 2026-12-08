@@ -16,6 +16,15 @@ function makeTmpDir(prefix = 'pw-hooks-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+// Write a hook script to disk and invoke it via `node "<path>"` so the command
+// behaves identically under POSIX sh and Windows cmd.exe (cmd.exe does not strip
+// single quotes, so `node -e '...'` fixtures are POSIX-only).
+function writeHookScript(dir, name, body) {
+  const scriptPath = path.join(dir, name);
+  fs.writeFileSync(scriptPath, body);
+  return `node "${scriptPath}"`;
+}
+
 test('computeHookId is deterministic and buildOfficialHookPayload constructs 2026 Claude & Cursor payloads', () => {
   const rec = {
     agent: 'claude',
@@ -111,7 +120,7 @@ test('dryRunHook sanitizes child env (strips secrets, sets POLICYWHY_DRY_RUN=1) 
 
     // 5. Wrong JSON layer (top-level permissionDecision without hookSpecificOutput)
     const badJsonRes = await dryRunHook(
-      { hookId: 'hk_bj', agent: 'claude', event: 'PreToolUse', type: 'command', command: `node -e 'console.log(JSON.stringify({permissionDecision:"deny"}))'`, file: dir, line: 1 },
+      { hookId: 'hk_bj', agent: 'claude', event: 'PreToolUse', type: 'command', command: writeHookScript(dir, 'bad-json.mjs', 'console.log(JSON.stringify({permissionDecision:"deny"}));\n'), file: dir, line: 1 },
       { cwd: dir }
     );
     assert.equal(badJsonRes.exitCode, 0);
@@ -120,7 +129,7 @@ test('dryRunHook sanitizes child env (strips secrets, sets POLICYWHY_DRY_RUN=1) 
 
     // 6. Plain-text >10,000 char stdout truncation alert
     const bigRes = await dryRunHook(
-      { hookId: 'hk_big', agent: 'claude', event: 'PreToolUse', type: 'command', command: `node -e 'process.stdout.write("x".repeat(12050))'`, file: dir, line: 1 },
+      { hookId: 'hk_big', agent: 'claude', event: 'PreToolUse', type: 'command', command: writeHookScript(dir, 'big-stdout.mjs', 'process.stdout.write("x".repeat(12050));\n'), file: dir, line: 1 },
       { cwd: dir }
     );
     assert.equal(bigRes.truncationWarning, true);
@@ -179,7 +188,7 @@ test('dryRunHook sanitizes child env (strips secrets, sets POLICYWHY_DRY_RUN=1) 
 
     // 9. I-2: Multi-byte UTF-8 across 64KB chunks (30,000 CJK chars = 90,000 bytes) -> exact code point count
     const cjkRes = await dryRunHook(
-      { hookId: 'hk_cjk', agent: 'claude', event: 'PreToolUse', type: 'command', command: `node -e 'process.stdout.write("中".repeat(30000))'`, file: dir, line: 1 },
+      { hookId: 'hk_cjk', agent: 'claude', event: 'PreToolUse', type: 'command', command: writeHookScript(dir, 'cjk-stdout.mjs', 'process.stdout.write("中".repeat(30000));\n'), file: dir, line: 1 },
       { cwd: dir }
     );
     assert.equal(cjkRes.stdoutBytes, 90000);
@@ -188,7 +197,7 @@ test('dryRunHook sanitizes child env (strips secrets, sets POLICYWHY_DRY_RUN=1) 
 
     // 10. I-2: Surrogate-pair emoji ('😀'.repeat(9999)) must NOT double-count as 19,998
     const emojiUnderRes = await dryRunHook(
-      { hookId: 'hk_em1', agent: 'claude', event: 'PreToolUse', type: 'command', command: `node -e 'process.stdout.write("😀".repeat(9999))'`, file: dir, line: 1 },
+      { hookId: 'hk_em1', agent: 'claude', event: 'PreToolUse', type: 'command', command: writeHookScript(dir, 'emoji-stdout.mjs', 'process.stdout.write("😀".repeat(9999));\n'), file: dir, line: 1 },
       { cwd: dir }
     );
     assert.equal(emojiUnderRes.stdoutChars, 9999);
@@ -201,7 +210,7 @@ test('dryRunHook sanitizes child env (strips secrets, sets POLICYWHY_DRY_RUN=1) 
         agent: 'claude',
         event: 'PreToolUse',
         type: 'command',
-        command: `node -e 'process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", additionalContext: "a".repeat(8000) }, systemMessage: "b".repeat(8000) }))'`,
+        command: writeHookScript(dir, 'json-ok.mjs', 'process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", additionalContext: "a".repeat(8000) }, systemMessage: "b".repeat(8000) }));\n'),
         file: dir,
         line: 1
       },
@@ -220,7 +229,7 @@ test('dryRunHook sanitizes child env (strips secrets, sets POLICYWHY_DRY_RUN=1) 
         agent: 'claude',
         event: 'PreToolUse',
         type: 'command',
-        command: `node -e 'process.stdout.write(JSON.stringify({ systemMessage: "b".repeat(10001) }))'`,
+        command: writeHookScript(dir, 'json-over.mjs', 'process.stdout.write(JSON.stringify({ systemMessage: "b".repeat(10001) }));\n'),
         file: dir,
         line: 1
       },
