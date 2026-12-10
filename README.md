@@ -51,6 +51,16 @@ npx policywhy why "Bash(git push --force origin main)" .
 
 ---
 
+## AI Assistant Integration
+
+`policywhy` is a standalone, read-only diagnostic CLI and local UI for AI coding agents — not an MCP server, plugin manifest bundle, or installable Agent Skill. Its tested integration surface is direct CLI invocation from Claude Code, Codex CLI, Cursor, or another agent shell while working inside a repository that uses those agents.
+
+- **Tested install/run:** `npx policywhy@0.1.0 audit .` (requires Node.js 20+; no package installation into the target repo is needed).
+- **Claude Code / Codex CLI / Cursor workflow:** ask the agent to run `npx policywhy@0.1.0 audit .`, `npx policywhy@0.1.0 why "Write(.env)" .`, or `npx policywhy@0.1.0 hook-test . --json` in the project root, then inspect the exact winning `file:line` rule and silent traps before editing permission files. `npx policywhy@0.1.0 audit --demo` runs the self-contained demo workspace without touching real configs.
+- **Agent Skills note:** this repository does not ship `SKILL.md`; if you maintain your own agent skills, they can invoke the commands above as ordinary shell commands.
+
+---
+
 ## What It Catches (15 Silent Traps)
 
 | ID | Agent | Silent Trap |
