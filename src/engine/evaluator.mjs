@@ -8,11 +8,13 @@
  */
 
 import {
+  extractShellFileReadTargets,
   matchFileSpecifier,
   matchIgnorePattern,
   matchShellSpecifier,
   matchWebFetchSpecifier,
   normalizeRulePath,
+  splitShellCommands,
   tokenizeShellCommand
 } from '../utils/matcher.mjs';
 import { evaluatePrefixRules, matchPrefixPattern } from '../loaders/starlark-rules.mjs';
@@ -392,7 +394,9 @@ function claudeRuleMatches(rule, parsed, claudePolicy) {
   if (parsed.kind === 'shell') {
     if (rule.tool !== 'Bash') return false;
     if (!rule.hasParens || rule.specifier === '*' || rule.specifier === '') return true;
-    return matchShellSpecifier(rule.specifier, parsed.command);
+    return matchShellSpecifier(rule.specifier, parsed.command, {
+      mode: rule.effect === 'allow' ? 'all' : 'any'
+    });
   }
 
   const fileMatchOpts = {
@@ -527,6 +531,31 @@ export function evaluateClaude(parsed, claudePolicy) {
     }
   }
 
+  // For compound shell commands without a deny/ask or single-rule full allow,
+  // check if distinct Bash allow rules collectively cover EVERY subcommand.
+  let partialAllowSegments = null;
+  if (parsed.kind === 'shell' && matchedInOrder.length === 0) {
+    const subcommands = splitShellCommands(parsed.command, { includeSubstitutions: true });
+    if (subcommands.length > 1) {
+      const bashAllows = (claudePolicy.rules.allow || []).filter((r) => r.tool === 'Bash');
+      const segRules = subcommands.map((seg) =>
+        bashAllows.find((r) => !r.hasParens || r.specifier === '*' || r.specifier === '' || matchShellSpecifier(r.specifier, seg, { mode: 'all' }))
+      );
+      const coveredCount = segRules.filter(Boolean).length;
+      if (coveredCount === subcommands.length) {
+        const seen = new Set();
+        for (const r of segRules) {
+          if (r && !seen.has(r)) {
+            seen.add(r);
+            matchedInOrder.push(r);
+          }
+        }
+      } else if (coveredCount > 0) {
+        partialAllowSegments = subcommands.filter((_, i) => !segRules[i]);
+      }
+    }
+  }
+
   // Find matching Claude hooks (with ReDoS-safe regex gate, never falling back to substring includes)
   const matchingHooks = [];
   for (const h of claudePolicy.hooks || []) {
@@ -572,8 +601,10 @@ export function evaluateClaude(parsed, claudePolicy) {
 
   const defaultMode = claudePolicy.settings?.defaultMode?.value || null;
   const disableBypass = claudePolicy.settings?.disableBypassPermissionsMode?.value;
+  const disableAuto = claudePolicy.settings?.disableAutoMode?.value;
   const denyInsteadOfPrompting = claudePolicy.settings?.denyInsteadOfPrompting?.value === true;
   const bypassActive = defaultMode === 'bypassPermissions' && disableBypass !== 'disable' && disableBypass !== true;
+  const autoModeActive = defaultMode === 'auto' && disableAuto !== 'disable' && disableAuto !== true;
 
   let winningRule = matchedInOrder.length > 0 ? formatRuleRef(matchedInOrder[0]) : null;
   const shadowedRules = matchedInOrder.slice(1).map((r) => ({
@@ -588,6 +619,12 @@ export function evaluateClaude(parsed, claudePolicy) {
       ? `No active Claude permission rule matched; dead rule "${deadSkipped[0].raw}" is silently ignored at runtime (use Edit(...) or Read(...) instead).`
       : 'No explicit Claude permission rule matched; falls back to interactive prompt/default mode.');
 
+  if (partialAllowSegments && partialAllowSegments.length > 0) {
+    caveats.push(
+      `Compound shell command only partially matched Bash allow rules; uncovered subcommand(s) [${partialAllowSegments.join(', ')}] prevent automatic allow.`
+    );
+  }
+
   if (decision === 'ask' && denyInsteadOfPrompting) {
     decision = 'deny';
     caveats.push('denyInsteadOfPrompting=true converts matched ask rule into deny.');
@@ -600,6 +637,53 @@ export function evaluateClaude(parsed, claudePolicy) {
   } else if (decision === 'ask' && bypassActive) {
     decision = 'allow';
     caveats.push('defaultMode="bypassPermissions" overrides ask prompts.');
+  } else if (decision === 'default' && autoModeActive) {
+    decision = 'allow';
+    reason = 'No explicit deny/ask rule matched and defaultMode="auto" auto-approves unmatched actions via classifier without interactive prompt.';
+    caveats.push('defaultMode="auto" auto-approves unmatched tool calls (including Bash file reads) without interactive confirmation; enforce explicit deny rules and fail-closed PreToolUse hooks.');
+  }
+
+  // Cross-tool Bash -> Read deny bypass & compound `cd` path caveats for shell commands
+  if (parsed.kind === 'shell') {
+    const shellInspect = extractShellFileReadTargets(parsed.command);
+    const readDenies = (claudePolicy.rules.deny || []).filter((r) => r.tool === 'Read' && !r.deadPathRule);
+    if (shellInspect.reads.length > 0 && readDenies.length > 0 && decision !== 'deny') {
+      const bypassed = [];
+      for (const rd of shellInspect.reads) {
+        const hitRule = readDenies.find((rule) => {
+          const isToolWide = !rule.hasParens || rule.specifier === '*' || rule.specifier === '';
+          if (isToolWide) return true;
+          const opts = {
+            projectDir: claudePolicy?.projectDir,
+            homeDir: claudePolicy?.homeDir,
+            settingsDir: rule.settingsDir,
+            ruleActionType: 'deny',
+            agent: 'claude'
+          };
+          return matchFileSpecifier(rule.specifier, rd.target, opts)
+            || (rd.resolvedTarget !== rd.target && matchFileSpecifier(rule.specifier, rd.resolvedTarget, opts));
+        });
+        if (hitRule) {
+          bypassed.push({ rd, hitRule });
+        }
+      }
+      if (bypassed.length > 0) {
+        const sample = bypassed[0];
+        caveats.push(
+          `Cross-tool bypass (CC-009): Bash command reads "${sample.rd.target}" via "${sample.rd.binary}", which is denied in Read ("${sample.hitRule.raw}") but NOT denied by any Bash rule.`
+        );
+      }
+    }
+    if (shellInspect.hasCompoundCd && readDenies.length > 0) {
+      const hasAbsOrPlatformCd = shellInspect.cdTargets.some(
+        (t) => t.startsWith('/') || /^[A-Za-z]:[\\/]/.test(t) || t.includes('\\')
+      );
+      if (hasAbsOrPlatformCd) {
+        caveats.push(
+          `Compound "cd ${shellInspect.cdTargets[0]}" chain with Read deny rules can behave inconsistently across POSIX and Windows Git Bash path normalization (CC-010).`
+        );
+      }
+    }
   }
 
   if (matchingReadDenyForWrite && decision !== 'deny') {
@@ -669,9 +753,10 @@ export function evaluateCodex(parsed, codexPolicy) {
   }
 
   if (parsed.kind === 'shell') {
-    // Report any ignored project rules that would have matched
+    // Report any ignored project rules that would have matched (using raw command for quote-safe compound splitting)
     for (const r of codexPolicy.ignoredPrefixRules || []) {
-      if (matchPrefixPattern(r.pattern, parsed.tokens)) {
+      const mode = r.decision === 'allow' ? 'all' : 'any';
+      if (matchPrefixPattern(r.pattern, parsed.command, { mode })) {
         skippedRules.push({
           ...formatRuleRef(r),
           reason: 'ignored_untrusted',
@@ -680,7 +765,12 @@ export function evaluateCodex(parsed, codexPolicy) {
       }
     }
 
-    const evalRes = evaluatePrefixRules(codexPolicy.prefixRules || [], parsed.tokens);
+    const evalRes = evaluatePrefixRules(codexPolicy.prefixRules || [], parsed.command);
+    if (evalRes.unallowedSegments && evalRes.unallowedSegments.length > 0) {
+      caveats.push(
+        `Compound shell command only partially matched Codex allow prefix_rule(s); uncovered subcommand(s) [${evalRes.unallowedSegments.map((s) => s.join(' ')).join(', ')}] fall back to approval_policy.`
+      );
+    }
     if (evalRes.winningRule) {
       const mapDec = { forbidden: 'deny', prompt: 'ask', allow: 'allow' };
       const decision = mapDec[evalRes.decision] || 'default';
@@ -863,7 +953,9 @@ function cursorRuleMatches(rule, parsed) {
   if (parsed.kind === 'shell') {
     if (rule.tool !== 'Shell') return false;
     if (!rule.hasParens || rule.specifier === '*' || rule.specifier === '') return true;
-    return matchShellSpecifier(rule.specifier, parsed.command);
+    return matchShellSpecifier(rule.specifier, parsed.command, {
+      mode: rule.effect === 'allow' ? 'all' : 'any'
+    });
   }
   if (parsed.kind === 'read') {
     if (rule.tool !== 'Read') return false;
@@ -914,6 +1006,32 @@ export function evaluateCursor(parsed, cursorPolicy) {
     for (const rule of cursorPolicy.rules[bucket] || []) {
       if (cursorRuleMatches(rule, parsed)) {
         matchedInOrder.push(rule);
+      }
+    }
+  }
+
+  // For compound Shell commands, allow only if EVERY subcommand is covered by Shell allow rules
+  if (parsed.kind === 'shell' && matchedInOrder.length === 0) {
+    const subcommands = splitShellCommands(parsed.command, { includeSubstitutions: true });
+    if (subcommands.length > 1) {
+      const shellAllows = (cursorPolicy.rules.allow || []).filter((r) => r.tool === 'Shell');
+      const segRules = subcommands.map((seg) =>
+        shellAllows.find((r) => !r.hasParens || r.specifier === '*' || r.specifier === '' || matchShellSpecifier(r.specifier, seg, { mode: 'all' }))
+      );
+      const coveredCount = segRules.filter(Boolean).length;
+      if (coveredCount === subcommands.length) {
+        const seen = new Set();
+        for (const r of segRules) {
+          if (r && !seen.has(r)) {
+            seen.add(r);
+            matchedInOrder.push(r);
+          }
+        }
+      } else if (coveredCount > 0) {
+        const uncovered = subcommands.filter((_, i) => !segRules[i]);
+        caveats.push(
+          `Compound shell command only partially matched Cursor Shell allow rules; uncovered subcommand(s) [${uncovered.join(', ')}] prevent automatic allow.`
+        );
       }
     }
   }
@@ -1029,6 +1147,38 @@ export function evaluateCursor(parsed, cursorPolicy) {
     };
     decision = 'deny';
     reason = `Blocked for Cursor Agent/Tab/@ reads by .cursorignore pattern "${cursorIgnoreMatch.raw}" (Shell/MCP still unconstrained).`;
+  }
+
+  // Cross-tool Shell -> Read deny / .cursorignore bypass caveat
+  if (parsed.kind === 'shell' && decision !== 'deny') {
+    const shellInspect = extractShellFileReadTargets(parsed.command);
+    if (shellInspect.reads.length > 0) {
+      const readDenies = (cursorPolicy.rules.deny || []).filter((r) => r.tool === 'Read');
+      let hitDesc = null;
+      for (const rd of shellInspect.reads) {
+        const hitRule = readDenies.find((rule) => {
+          const isToolWide = !rule.hasParens || rule.specifier === '*' || rule.specifier === '';
+          if (isToolWide) return true;
+          return matchFileSpecifier(rule.specifier, rd.target, { agent: 'cursor' })
+            || (rd.resolvedTarget !== rd.target && matchFileSpecifier(rule.specifier, rd.resolvedTarget, { agent: 'cursor' }));
+        });
+        if (hitRule) {
+          hitDesc = `Read deny rule "${hitRule.raw}"`;
+          break;
+        }
+        const ign = evaluateIgnorePatterns(cursorPolicy.cursorIgnore?.patterns, rd.target)
+          || (rd.resolvedTarget !== rd.target ? evaluateIgnorePatterns(cursorPolicy.cursorIgnore?.patterns, rd.resolvedTarget) : null);
+        if (ign) {
+          hitDesc = `.cursorignore pattern "${ign.raw}"`;
+          break;
+        }
+      }
+      if (hitDesc) {
+        caveats.push(
+          `Cross-tool bypass (CUR-003): Shell command reads "${shellInspect.reads[0].target}" via "${shellInspect.reads[0].binary}", which is protected by ${hitDesc} but NOT denied by any Shell rule.`
+        );
+      }
+    }
   }
 
   const hasFailClosedHook = matchingHooks.some((h) => h.event !== 'afterFileEdit' && h.failClosed);

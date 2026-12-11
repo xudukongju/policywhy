@@ -19,7 +19,7 @@ const HELP_TEXT = `policywhy v${VERSION} — Read-only permission & hook explain
 
 Usage:
   policywhy [ui] [dir] [options]            Launch local 127.0.0.1 web inspector (default port 4319)
-  policywhy audit|scan [dir] [options]      Audit layers, 15 silent traps, and 6-probe matrix
+  policywhy audit|scan [dir] [options]      Audit layers, 18 silent traps, and 11-probe matrix
   policywhy why <action> [dir] [options]    Explain how an action resolves across all 3 agents
   policywhy hook-test [dir] [options]       Preview official 2026 hook payloads (add --run to dry-run)
   policywhy report [dir] --out <file>       Generate a standalone zero-script redacted HTML report
@@ -119,7 +119,7 @@ function formatAuditText(audit) {
   lines.push(`Traps: ${summary.totalTraps} (critical: ${c.critical}, high: ${c.high}, medium: ${c.medium}, low: ${c.low}) | Hooks: ${summary.hookCount} | Matrix gaps: ${summary.matrixGaps}/${summary.matrixTotal}`);
   lines.push('');
 
-  lines.push('Cross-Agent 6-Probe Protection Matrix:');
+  lines.push(`Cross-Agent ${matrix.length}-Probe Protection Matrix:`);
   for (const row of matrix) {
     const fmt = (ag) => {
       const cell = row.agents[ag];
@@ -127,7 +127,7 @@ function formatAuditText(audit) {
       return cell.protected ? cell.decision : `${cell.decision}!`;
     };
     const gapTag = row.hasGap ? ' [GAP]' : '';
-    lines.push(`  ${row.action.padEnd(36)} claude=${fmt('claude').padEnd(8)} codex=${fmt('codex').padEnd(8)} cursor=${fmt('cursor').padEnd(8)}${gapTag}`);
+    lines.push(`  ${row.action.padEnd(40)} claude=${fmt('claude').padEnd(8)} codex=${fmt('codex').padEnd(8)} cursor=${fmt('cursor').padEnd(8)}${gapTag}`);
   }
   lines.push('');
 

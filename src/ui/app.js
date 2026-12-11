@@ -205,7 +205,7 @@ function switchTab(tabName) {
 /* ==================== AUDIT & MATRIX VIEW ==================== */
 
 function renderWorkspaceHeader(audit) {
-  document.getElementById('app-version').textContent = `v${audit.version || '0.1.0'}`;
+  document.getElementById('app-version').textContent = `v${audit.version || '0.1.1'}`;
   const wsName = document.getElementById('workspace-name');
   wsName.textContent = audit.workspace?.projectName || 'workspace';
   wsName.title = audit.workspace?.projectDir || '';

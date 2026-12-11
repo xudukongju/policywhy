@@ -210,7 +210,7 @@ export function generateHtmlReport(auditResult, options = {}) {
 <body>
   <main>
     <header>
-      <div class="eyebrow">policywhy v0.1.0 · Redacted Offline Policy Audit</div>
+      <div class="eyebrow">policywhy v${escapeHtml(auditResult.version || '0.1.1')} · Redacted Offline Policy Audit</div>
       <h1>Multi-Agent Permission &amp; Hook Audit</h1>
       <div class="meta">
         <span>Workspace: <code>${esc(auditResult.workspace?.projectDir || '<workspace>')}</code></span>
@@ -285,7 +285,7 @@ export function generateHtmlReport(auditResult, options = {}) {
       </table>
     </section>
 
-    <footer>Generated offline by policywhy v0.1.0 — zero scripts, redacted paths &amp; credentials.</footer>
+    <footer>Generated offline by policywhy v${escapeHtml(auditResult.version || '0.1.1')} — zero scripts, redacted paths &amp; credentials.</footer>
   </main>
 </body>
 </html>

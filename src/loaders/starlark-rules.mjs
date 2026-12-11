@@ -8,7 +8,7 @@
  *   - offline execution of match / not_match assertions & shadowed/dead-rule detection
  */
 
-import { tokenizeShellCommand } from '../utils/matcher.mjs';
+import { splitShellCommands, tokenizeShellCommand } from '../utils/matcher.mjs';
 
 export const CODEX_DECISION_RANK = {
   allow: 1,
@@ -296,16 +296,45 @@ export function normalizeCommandTokens(sample) {
   return tokenizeShellCommand(String(sample || ''));
 }
 
+const SHELL_CONTROL_TOKENS = new Set(['&&', '||', ';', '|', '|&', '&']);
+
 /**
- * Test whether a command (token list or string) matches a Codex `prefix_rule` pattern.
- * Each element of `pattern` may be a string (exact token) or an array of alternative strings.
- * @param {Array<string|string[]>} pattern
- * @param {string|string[]} command
- * @returns {boolean}
+ * Split a command (raw shell string or argv token array) into per-subcommand argv token lists.
+ * Respects shell quoting and escapes when given a string, and splits only on standalone
+ * control-operator tokens when given a pre-tokenized array.
+ * @param {string|string[]} sample
+ * @returns {string[][]}
  */
-export function matchPrefixPattern(pattern, command) {
+export function splitCommandTokenSegments(sample) {
+  if (Array.isArray(sample)) {
+    const segs = [];
+    let cur = [];
+    for (const rawTok of sample) {
+      const tok = String(rawTok);
+      if (SHELL_CONTROL_TOKENS.has(tok)) {
+        if (cur.length > 0) {
+          segs.push(cur);
+          cur = [];
+        }
+      } else {
+        cur.push(tok);
+      }
+    }
+    if (cur.length > 0) segs.push(cur);
+    return segs;
+  }
+
+  const parts = splitShellCommands(String(sample || ''), { includeSubstitutions: true });
+  const segs = [];
+  for (const part of parts) {
+    const toks = tokenizeShellCommand(part);
+    if (toks.length > 0) segs.push(toks);
+  }
+  return segs;
+}
+
+function matchSinglePrefixTokens(pattern, tokens) {
   if (!Array.isArray(pattern) || pattern.length === 0) return false;
-  const tokens = normalizeCommandTokens(command);
   if (tokens.length < pattern.length) return false;
   for (let i = 0; i < pattern.length; i++) {
     const matcher = pattern[i];
@@ -320,46 +349,125 @@ export function matchPrefixPattern(pattern, command) {
 }
 
 /**
+ * Test whether a command (token list or string) matches a Codex `prefix_rule` pattern.
+ * Splits compound shell commands (`&&`, `||`, `;`, `|`, command substitutions).
+ * - `mode: 'any'` (default): returns true if ANY subcommand matches the prefix pattern.
+ * - `mode: 'all'`: returns true only if EVERY subcommand matches the prefix pattern.
+ * Each element of `pattern` may be a string (exact token) or an array of alternative strings.
+ * @param {Array<string|string[]>} pattern
+ * @param {string|string[]} command
+ * @param {{ mode?: 'any' | 'all' }} [options]
+ * @returns {boolean}
+ */
+export function matchPrefixPattern(pattern, command, options = {}) {
+  if (!Array.isArray(pattern) || pattern.length === 0) return false;
+  const mode = options.mode === 'all' ? 'all' : 'any';
+  const segments = splitCommandTokenSegments(command);
+  if (segments.length === 0) return false;
+  if (mode === 'all') {
+    return segments.every((seg) => matchSinglePrefixTokens(pattern, seg));
+  }
+  return segments.some((seg) => matchSinglePrefixTokens(pattern, seg));
+}
+
+/**
  * Evaluate a list of active Codex `prefix_rule`s against a shell command.
+ * Splits compound shell commands so:
+ *   - `forbidden` / `prompt` rules trigger if ANY subcommand matches (strictest wins).
+ *   - `allow` rules only grant overall approval when EVERY subcommand is covered by an `allow` rule.
  * Conflict resolution: strictest decision wins (`forbidden > prompt > allow`).
  * @param {Array<object>} rules
  * @param {string|string[]} command
- * @returns {{ decision: string|null, winningRule: object|null, matchedRules: Array<object>, shadowedRules: Array<object> }}
+ * @returns {{
+ *   decision: string|null,
+ *   winningRule: object|null,
+ *   matchedRules: Array<object>,
+ *   shadowedRules: Array<object>,
+ *   unallowedSegments?: string[][]
+ * }}
  */
 export function evaluatePrefixRules(rules, command) {
-  const matched = [];
-  for (const rule of rules) {
-    if (matchPrefixPattern(rule.pattern, command)) {
-      matched.push(rule);
-    }
-  }
-  if (matched.length === 0) {
+  const segments = splitCommandTokenSegments(command);
+  if (segments.length === 0) {
     return { decision: null, winningRule: null, matchedRules: [], shadowedRules: [] };
   }
 
-  // Sort by strictest decision first (forbidden=3 > prompt=2 > allow=1), preserving declaration order on ties
-  const sorted = [...matched].sort((a, b) => {
-    const ra = CODEX_DECISION_RANK[a.decision] || 0;
-    const rb = CODEX_DECISION_RANK[b.decision] || 0;
-    return rb - ra;
-  });
+  const restrictiveMatched = [];
+  const allowMatchesBySeg = segments.map(() => []);
 
-  const winningRule = sorted[0];
-  const shadowedRules = sorted.slice(1).map((r) => ({
-    ...r,
-    shadowedBy: {
-      file: winningRule.file,
-      line: winningRule.line,
-      decision: winningRule.decision,
-      raw: winningRule.raw
+  for (const rule of rules) {
+    if (!Array.isArray(rule.pattern) || rule.pattern.length === 0) continue;
+    if (rule.decision === 'forbidden' || rule.decision === 'prompt') {
+      if (segments.some((seg) => matchSinglePrefixTokens(rule.pattern, seg))) {
+        restrictiveMatched.push(rule);
+      }
+    } else if (rule.decision === 'allow') {
+      for (let i = 0; i < segments.length; i++) {
+        if (matchSinglePrefixTokens(rule.pattern, segments[i])) {
+          allowMatchesBySeg[i].push(rule);
+        }
+      }
     }
-  }));
+  }
+
+  const allAllowRulesSet = new Set();
+  for (const list of allowMatchesBySeg) {
+    for (const r of list) allAllowRulesSet.add(r);
+  }
+  const allAllowMatchedRules = [...allAllowRulesSet];
+  const allSegmentsAllowed = allowMatchesBySeg.every((list) => list.length > 0);
+  const unallowedSegments = segments.filter((_, idx) => allowMatchesBySeg[idx].length === 0);
+
+  if (restrictiveMatched.length > 0) {
+    const combined = [...restrictiveMatched, ...allAllowMatchedRules];
+    const sorted = [...combined].sort((a, b) => {
+      const ra = CODEX_DECISION_RANK[a.decision] || 0;
+      const rb = CODEX_DECISION_RANK[b.decision] || 0;
+      return rb - ra;
+    });
+    const winningRule = sorted[0];
+    const shadowedRules = sorted.slice(1).map((r) => ({
+      ...r,
+      shadowedBy: {
+        file: winningRule.file,
+        line: winningRule.line,
+        decision: winningRule.decision,
+        raw: winningRule.raw
+      }
+    }));
+    return {
+      decision: winningRule.decision,
+      winningRule,
+      matchedRules: sorted,
+      shadowedRules
+    };
+  }
+
+  if (allSegmentsAllowed && allAllowMatchedRules.length > 0) {
+    const winningRule = allAllowMatchedRules[0];
+    const shadowedRules = allAllowMatchedRules.slice(1).map((r) => ({
+      ...r,
+      shadowedBy: {
+        file: winningRule.file,
+        line: winningRule.line,
+        decision: winningRule.decision,
+        raw: winningRule.raw
+      }
+    }));
+    return {
+      decision: 'allow',
+      winningRule,
+      matchedRules: allAllowMatchedRules,
+      shadowedRules
+    };
+  }
 
   return {
-    decision: winningRule.decision,
-    winningRule,
-    matchedRules: sorted,
-    shadowedRules
+    decision: null,
+    winningRule: null,
+    matchedRules: [],
+    shadowedRules: [],
+    unallowedSegments: allAllowMatchedRules.length > 0 ? unallowedSegments : undefined
   };
 }
 

@@ -153,7 +153,7 @@ process.stdout.write(JSON.stringify({ permission: 'allow' }) + '\\n');
       {
         permissions: {
           ask: ['Bash(git push:*)'],
-          allow: ['Bash(npm test:*)']
+          allow: ['Bash(npm test:*)', 'Bash(cat *)']
         }
       },
       null,

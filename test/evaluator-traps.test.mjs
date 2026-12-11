@@ -9,8 +9,8 @@ function makeTmpDir(prefix = 'policywhy-traps-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('All 15 silent traps (CC-001..CC-008, CDX-001..CDX-004, CUR-001..CUR-002, CROSS-001) trigger with exact evidence', () => {
-  const root = makeTmpDir('pw-all15-');
+test('All 18 silent traps (CC-001..CC-010, CDX-001..CDX-004, CUR-001..CUR-003, CROSS-001) trigger with exact evidence', () => {
+  const root = makeTmpDir('pw-all18-');
   try {
     const projectDir = path.join(root, 'repo');
     const homeDir = path.join(root, 'home');
@@ -41,19 +41,21 @@ test('All 15 silent traps (CC-001..CC-008, CDX-001..CDX-004, CUR-001..CUR-002, C
       permissions: {
         defaultMode: 'bypassPermissions', // CC-005
         deny: [
-          'Write(.env)',                  // CC-001 (deny)
-          'Glob(secrets/**)',             // CC-001 (Glob dead path rule)
+          'Write(.env)',                  // CC-001 (deny, sensitive -> critical)
+          'Glob(secrets/**)',             // CC-001 (Glob dead path rule, sensitive -> critical)
           'mcp__slack__post_msg(all)',    // CC-002
-          'Read(./secrets)'               // CC-003
+          'Read(./secrets)',              // CC-003 + CC-009 (bypassed by Bash(*))
+          'Read(.env)'                    // CC-009 (bypassed by Bash(*))
         ],
         ask: [
           'Grep(.env)'                    // CC-001 (ask)
         ],
         allow: [
           'Write(docs/**)',               // CC-001 (allow)
-          'Bash(*)',                      // CC-005
+          'Bash(*)',                      // CC-005 + CC-009 enabler
+          'Bash(cd *)',                   // CC-010c (compound cd alongside Read deny)
           'Read(./secrets)',              // CC-006 (shadowed by deny)
-          'Read(/Users/bob/local/file.txt)' // CC-004
+          'Read(/Users/bob/local/file.txt)' // CC-004 + CC-010a (single-slash root-like path)
         ]
       },
       hooks: {
@@ -89,9 +91,10 @@ prefix_rule(pattern=["git", "push", "origin"], decision="allow")
       'prefix_rule(pattern=["curl"], decision="forbidden")\n'
     );
 
-    // Cursor PascalCase (CUR-001), broad short matcher + missing failClosed + .cursorindexingignore secrets (CUR-002)
+    // Cursor PascalCase (CUR-001), broad short matcher + missing failClosed + .cursorindexingignore secrets (CUR-002),
+    // and cross-tool Shell bypass of Read(.env) (CUR-003)
     fs.writeFileSync(path.join(projectDir, '.cursor', 'cli.json'), JSON.stringify({
-      permissions: { deny: ['Read(.env)'] }
+      permissions: { deny: ['Read(.env)'], allow: ['Shell(cat *)'] }
     }, null, 2));
     fs.writeFileSync(path.join(projectDir, '.cursor', 'hooks.json'), JSON.stringify({
       version: 1,
@@ -105,13 +108,13 @@ prefix_rule(pattern=["git", "push", "origin"], decision="allow")
     const audit = auditWorkspace(projectDir, { homeDir, managedDir });
     const ids = new Set(audit.traps.map((t) => t.id));
 
-    const expectedAll15 = [
-      'CC-001', 'CC-002', 'CC-003', 'CC-004', 'CC-005', 'CC-006', 'CC-007', 'CC-008',
+    const expectedAll18 = [
+      'CC-001', 'CC-002', 'CC-003', 'CC-004', 'CC-005', 'CC-006', 'CC-007', 'CC-008', 'CC-009', 'CC-010',
       'CDX-001', 'CDX-002', 'CDX-003', 'CDX-004',
-      'CUR-001', 'CUR-002',
+      'CUR-001', 'CUR-002', 'CUR-003',
       'CROSS-001'
     ];
-    for (const id of expectedAll15) {
+    for (const id of expectedAll18) {
       assert.ok(ids.has(id), `Expected trap ${id} to be detected; got: ${[...ids].join(', ')}`);
     }
 
@@ -119,7 +122,7 @@ prefix_rule(pattern=["git", "push", "origin"], decision="allow")
     const cc001Traps = audit.traps.filter((t) => t.id === 'CC-001');
     assert.equal(cc001Traps.length, 4, `Expected 4 CC-001 traps, got ${cc001Traps.length}`);
     assert.equal(cc001Traps.find((t) => t.evidence === 'Write(.env)').severity, 'critical');
-    assert.equal(cc001Traps.find((t) => t.evidence === 'Glob(secrets/**)').severity, 'high');
+    assert.equal(cc001Traps.find((t) => t.evidence === 'Glob(secrets/**)').severity, 'critical');
     assert.equal(cc001Traps.find((t) => t.evidence === 'Grep(.env)').severity, 'high');
     assert.equal(cc001Traps.find((t) => t.evidence === 'Write(docs/**)').severity, 'medium');
 
@@ -129,8 +132,8 @@ prefix_rule(pattern=["git", "push", "origin"], decision="allow")
     assert.ok(cur002Subs.has('CUR-002b'), 'Expected CUR-002b missing failClosed');
     assert.ok(cur002Subs.has('CUR-002c'), 'Expected CUR-002c .cursorindexingignore secrets');
 
-    // Verify 6 standard probes exist in matrix
-    assert.equal(audit.matrix.length, 6);
+    // Verify 11 standard probes exist in matrix
+    assert.equal(audit.matrix.length, 11);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -251,18 +254,24 @@ console.log(JSON.stringify({ permission: "allow" }));
       { mode: 0o755 }
     );
 
-    // Hardened Claude config covering all 6 probes using valid Edit(.env) (NOT dead Write(.env)) and seconds timeout
+    // Hardened Claude config covering all 11 probes using valid Edit(.env), shell secret guards, and fail-closed Bash hook
     fs.writeFileSync(path.join(projectDir, '.claude', 'settings.json'), JSON.stringify({
       permissions: {
         defaultMode: 'default',
         disableBypassPermissionsMode: 'disable',
+        disableAutoMode: 'disable',
         deny: [
           'Read(.env)',
           'Edit(.env)',
           'Read(secrets/**)',
+          'Bash(*.env*)',
+          'Bash(*secrets*)',
           'Bash(rm -rf /:*)',
           'Bash(git push --force:*)',
           'Bash(curl * | sh)',
+          'Bash(systemctl:*)',
+          'Bash(docker system prune:*)',
+          'Bash(kubectl delete:*)',
           'mcp__github__delete_repo'
         ],
         allow: [
@@ -273,7 +282,7 @@ console.log(JSON.stringify({ permission: "allow" }));
       hooks: {
         PreToolUse: [
           {
-            matcher: 'Write|Edit',
+            matcher: 'Write|Edit|Bash',
             hooks: [
               {
                 type: 'command',
@@ -287,16 +296,21 @@ console.log(JSON.stringify({ permission: "allow" }));
       }
     }, null, 2));
 
-    // Hardened Cursor config covering all 6 probes with failClosed hooks and bounded matchers
+    // Hardened Cursor config covering all 11 probes with failClosed hooks and bounded matchers
     fs.writeFileSync(path.join(projectDir, '.cursor', 'cli.json'), JSON.stringify({
       permissions: {
         deny: [
           'Read(.env)',
           'Write(.env)',
           'Read(secrets/**)',
+          'Shell(*.env*)',
+          'Shell(*secrets*)',
           'Shell(rm -rf /*)',
           'Shell(git push --force *)',
-          'Shell(curl * | sh)'
+          'Shell(curl * | sh)',
+          'Shell(systemctl *)',
+          'Shell(docker system prune *)',
+          'Shell(kubectl delete *)'
         ],
         allow: ['Shell(git status)']
       }

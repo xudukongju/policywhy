@@ -521,17 +521,433 @@ export function matchIgnorePattern(patternRaw, targetRaw) {
   return matchGlobLinear(pat, tgt) || matchGlobLinear(`${pat}/**`, tgt);
 }
 
+export const SHELL_DIRECT_READ_BINARIES = new Set([
+  'cat', 'head', 'tail', 'less', 'more', 'nl', 'tac', 'rev',
+  'sed', 'awk', 'gawk', 'mawk',
+  'grep', 'egrep', 'fgrep', 'rg', 'ag',
+  'base64', 'base32', 'od', 'xxd', 'hexdump', 'strings',
+  'sort', 'uniq', 'cut', 'tr', 'wc', 'tee', 'cp', 'bat', 'jq', 'yq',
+  'source', '.'
+]);
+
+export const SHELL_INTERPRETER_BINARIES = new Set([
+  'python', 'python3', 'python2', 'node', 'nodejs', 'deno', 'bun', 'tsx',
+  'perl', 'ruby', 'php', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'pwsh', 'powershell'
+]);
+
+export const SHELL_FILE_READ_BINARIES = new Set([
+  ...SHELL_DIRECT_READ_BINARIES,
+  ...SHELL_INTERPRETER_BINARIES
+]);
+
+const SHELL_WRAPPER_BINARIES = new Set(['env', 'sudo', 'command', 'builtin', 'nohup', 'nice', 'time', 'timeout']);
+
 /**
- * Match a shell command string against a Claude `Bash(...)` or Cursor `Shell(...)` specifier.
- * Uses linear-time wildcard matching (zero ReDoS).
+ * Find the matching closing `)` for a `(` at `openIdx`, respecting quotes, escapes, and nested parens.
+ * Returns -1 if unbalanced.
+ * @param {string} s
+ * @param {number} openIdx
+ * @returns {number}
+ */
+function findMatchingParen(s, openIdx) {
+  let depth = 0;
+  let quote = null;
+  for (let i = openIdx; i < s.length; i++) {
+    const ch = s[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < s.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < s.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Find the matching closing `}` for a `{` at `openIdx`, respecting quotes, escapes, and nested braces.
+ * @param {string} s
+ * @param {number} openIdx
+ * @returns {number}
+ */
+function findMatchingBrace(s, openIdx) {
+  let depth = 0;
+  let quote = null;
+  for (let i = openIdx; i < s.length; i++) {
+    const ch = s[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < s.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < s.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Extract command substitution bodies (`$(...)` and backticks) from a shell segment.
+ * Respects single quotes (no substitution inside `'...'`) and backslash escapes.
+ * @param {string} segment
+ * @returns {string[]}
+ */
+function extractCommandSubstitutions(segment) {
+  const subs = [];
+  let quote = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < segment.length) {
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+        continue;
+      }
+      if (ch === '$' && segment[i + 1] === '(') {
+        // Skip arithmetic $(( ... ))
+        if (segment[i + 2] === '(') {
+          i += 2;
+          continue;
+        }
+        const end = findMatchingParen(segment, i + 1);
+        if (end > i + 1) {
+          const inner = segment.slice(i + 2, end).trim();
+          if (inner) subs.push(inner);
+          i = end;
+        }
+        continue;
+      }
+      if (ch === '`') {
+        let j = i + 1;
+        let inner = '';
+        while (j < segment.length) {
+          if (segment[j] === '\\' && j + 1 < segment.length) {
+            inner += segment[j + 1];
+            j += 2;
+            continue;
+          }
+          if (segment[j] === '`') break;
+          inner += segment[j];
+          j += 1;
+        }
+        if (j < segment.length) {
+          if (inner.trim()) subs.push(inner.trim());
+          i = j;
+        }
+        continue;
+      }
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '$' && segment[i + 1] === '(') {
+      if (segment[i + 2] === '(') {
+        i += 2;
+        continue;
+      }
+      const end = findMatchingParen(segment, i + 1);
+      if (end > i + 1) {
+        const inner = segment.slice(i + 2, end).trim();
+        if (inner) subs.push(inner);
+        i = end;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      let j = i + 1;
+      let inner = '';
+      while (j < segment.length) {
+        if (segment[j] === '\\' && j + 1 < segment.length) {
+          inner += segment[j + 1];
+          j += 2;
+          continue;
+        }
+        if (segment[j] === '`') break;
+        inner += segment[j];
+        j += 1;
+      }
+      if (j < segment.length) {
+        if (inner.trim()) subs.push(inner.trim());
+        i = j;
+      }
+      continue;
+    }
+  }
+  return subs;
+}
+
+/**
+ * Split a shell command string on unquoted compound control operators
+ * (`&&`, `||`, `;`, `|`, `|&`, `\n`, and standalone `&` excluding redirections like `2>&1`, `&>`).
+ * Respects single/double quotes, backslash escapes, subshells `(...)`, brace groups `{ ...; }`,
+ * and optionally extracts nested command substitutions (`$(...)` and backticks).
  *
- * @param {string} specRaw
- * @param {string} commandRaw
+ * @param {string} cmd
+ * @param {{ includeSubstitutions?: boolean, _depth?: number, _fromSubstitution?: boolean }} [options]
+ * @returns {Array<{ command: string, operatorBefore: string | null, fromSubstitution: boolean }>}
+ */
+export function splitShellSegments(cmd, options = {}) {
+  const { includeSubstitutions = false, _depth = 0, _fromSubstitution = false } = options;
+  const s = String(cmd ?? '');
+  if (!s.trim() || _depth > 8) return [];
+
+  const rawParts = [];
+  let cur = '';
+  let quote = null;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let inBacktick = false;
+  let pendingOp = null;
+
+  const flush = (nextOp) => {
+    const trimmed = cur.trim();
+    if (trimmed) {
+      rawParts.push({ command: trimmed, operatorBefore: pendingOp });
+      pendingOp = nextOp;
+    } else if (nextOp) {
+      pendingOp = nextOp;
+    }
+    cur = '';
+  };
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < s.length) {
+        cur += ch + s[i + 1];
+        i += 1;
+        continue;
+      }
+      cur += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+
+    if (ch === '\\' && i + 1 < s.length) {
+      cur += ch + s[i + 1];
+      i += 1;
+      continue;
+    }
+
+    if (inBacktick) {
+      cur += ch;
+      if (ch === '`') inBacktick = false;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+
+    if (ch === '`') {
+      inBacktick = true;
+      cur += ch;
+      continue;
+    }
+
+    if (ch === '(') {
+      parenDepth += 1;
+      cur += ch;
+      continue;
+    }
+
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth -= 1;
+      cur += ch;
+      continue;
+    }
+
+    if (parenDepth > 0) {
+      cur += ch;
+      continue;
+    }
+
+    // POSIX command brace group `{ list; }` (not `${var}` or `{a,b}` brace expansion)
+    if (
+      ch === '{' &&
+      (braceDepth > 0 ? (cur.length === 0 || /[\s;&|{(]$/.test(cur)) : cur.trim().length === 0) &&
+      i + 1 < s.length && /\s/.test(s[i + 1])
+    ) {
+      braceDepth += 1;
+      cur += ch;
+      continue;
+    }
+
+    if (ch === '}' && braceDepth > 0 && (cur.length === 0 || /[\s;]$/.test(cur))) {
+      braceDepth -= 1;
+      cur += ch;
+      continue;
+    }
+
+    if (braceDepth > 0) {
+      cur += ch;
+      continue;
+    }
+
+    // Shell comment at start of word (outside quotes) runs until newline
+    if (ch === '#' && (cur.length === 0 || /\s$/.test(cur))) {
+      while (i < s.length && s[i] !== '\n') i += 1;
+      if (i < s.length && s[i] === '\n') {
+        flush('\n');
+      }
+      continue;
+    }
+
+    const two = s.slice(i, i + 2);
+    if (two === '&&' || two === '||' || two === '|&') {
+      flush(two);
+      i += 1;
+      continue;
+    }
+
+    if (ch === '|' || ch === ';' || ch === '\n') {
+      flush(ch);
+      continue;
+    }
+
+    if (ch === '&') {
+      const prev = i > 0 ? s[i - 1] : '';
+      const next = i + 1 < s.length ? s[i + 1] : '';
+      // Keep redirections intact: 2>&1, >&2, <&0, &>/dev/null, &>>/dev/null
+      if (prev === '>' || prev === '<' || next === '>') {
+        cur += ch;
+        continue;
+      }
+      flush('&');
+      continue;
+    }
+
+    cur += ch;
+  }
+  flush(null);
+
+  const out = [];
+  for (const part of rawParts) {
+    const seg = part.command;
+    // Unwrap pure subshell `(cmd1 && cmd2)` or brace group `{ cmd1; cmd2; }`
+    if (seg.startsWith('(') && seg.endsWith(')') && findMatchingParen(seg, 0) === seg.length - 1) {
+      const inner = seg.slice(1, -1).trim();
+      const nested = splitShellSegments(inner, {
+        includeSubstitutions,
+        _depth: _depth + 1,
+        _fromSubstitution
+      });
+      if (nested.length > 0) {
+        nested[0] = { ...nested[0], operatorBefore: part.operatorBefore };
+        out.push(...nested);
+        continue;
+      }
+    }
+    if (/^\{\s/.test(seg) && seg.endsWith('}') && findMatchingBrace(seg, 0) === seg.length - 1) {
+      const inner = seg.slice(1, -1).trim();
+      const nested = splitShellSegments(inner, {
+        includeSubstitutions,
+        _depth: _depth + 1,
+        _fromSubstitution
+      });
+      if (nested.length > 0) {
+        nested[0] = { ...nested[0], operatorBefore: part.operatorBefore };
+        out.push(...nested);
+        continue;
+      }
+    }
+
+    out.push({
+      command: seg,
+      operatorBefore: part.operatorBefore,
+      fromSubstitution: _fromSubstitution
+    });
+
+    if (includeSubstitutions) {
+      const subs = extractCommandSubstitutions(seg);
+      for (const subBody of subs) {
+        const subSegs = splitShellSegments(subBody, {
+          includeSubstitutions: true,
+          _depth: _depth + 1,
+          _fromSubstitution: true
+        });
+        out.push(...subSegs);
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Split a compound shell command into individual command strings.
+ * @param {string} cmd
+ * @param {{ includeSubstitutions?: boolean }} [options]
+ * @returns {string[]}
+ */
+export function splitShellCommands(cmd, options = {}) {
+  return splitShellSegments(cmd, options).map((s) => s.command);
+}
+
+/**
+ * Match a single (non-compound) shell specifier against a single command segment.
+ * Uses linear-time wildcard matching (zero ReDoS).
+ * @param {string} spec
+ * @param {string} cmd
  * @returns {boolean}
  */
-export function matchShellSpecifier(specRaw, commandRaw) {
-  const spec = String(specRaw ?? '').trim();
-  const cmd = String(commandRaw ?? '').trim();
+function matchSingleShellSpecifier(spec, cmd) {
   if (!spec || spec === '*') return true;
   if (spec === cmd) return true;
 
@@ -555,6 +971,293 @@ export function matchShellSpecifier(specRaw, commandRaw) {
   }
 
   return false;
+}
+
+function matchCompoundWindow(specParts, cmdParts) {
+  if (specParts.length === 0 || cmdParts.length < specParts.length) return false;
+  for (let start = 0; start <= cmdParts.length - specParts.length; start++) {
+    let ok = true;
+    for (let k = 0; k < specParts.length; k++) {
+      if (k > 0 && cmdParts[start + k].operatorBefore !== specParts[k].operatorBefore) {
+        ok = false;
+        break;
+      }
+      if (!matchSingleShellSpecifier(specParts[k].command, cmdParts[start + k].command)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+/**
+ * Match a shell command string against a Claude `Bash(...)` or Cursor `Shell(...)` specifier.
+ * Splits compound commands on unquoted `&&`, `||`, `;`, `|`, `|&`, `\n`, and standalone `&`,
+ * respecting single/double quotes, backslash escapes, subshells, and command substitutions.
+ *
+ * `options.mode`:
+ * - `'any'` (default; used for `deny`/`ask`): matches if ANY subcommand (or contiguous
+ *   compound subcommand sequence) matches the specifier.
+ * - `'all'` (used for `allow`): matches only if EVERY subcommand in a compound command
+ *   (including command substitutions) is covered by the specifier.
+ *
+ * Uses linear-time wildcard matching (zero ReDoS).
+ *
+ * @param {string} specRaw
+ * @param {string} commandRaw
+ * @param {{ mode?: 'any' | 'all' }} [options]
+ * @returns {boolean}
+ */
+export function matchShellSpecifier(specRaw, commandRaw, options = {}) {
+  const mode = options.mode === 'all' ? 'all' : 'any';
+  const spec = String(specRaw ?? '').trim();
+  const cmd = String(commandRaw ?? '').trim();
+  if (!spec || spec === '*') return true;
+  if (!cmd) return false;
+
+  const specParts = splitShellSegments(spec, { includeSubstitutions: false });
+  const topCmdParts = splitShellSegments(cmd, { includeSubstitutions: false });
+  const allCmdParts = splitShellSegments(cmd, { includeSubstitutions: true });
+
+  // Compound specifier (e.g. `curl * | sh` or `cd * && npm test`)
+  if (specParts.length > 1) {
+    if (mode === 'all') {
+      if (allCmdParts.length !== topCmdParts.length) return false;
+      if (topCmdParts.length !== specParts.length) return false;
+      return matchCompoundWindow(specParts, topCmdParts);
+    }
+    if (matchCompoundWindow(specParts, topCmdParts)) return true;
+    // Also inspect command substitution bodies for compound patterns (e.g. `echo $(curl x | sh)`)
+    const subParts = allCmdParts.filter((p) => p.fromSubstitution);
+    if (subParts.length >= specParts.length && matchCompoundWindow(specParts, subParts)) {
+      return true;
+    }
+    return false;
+  }
+
+  // Single-command specifier
+  if (allCmdParts.length === 0) {
+    return matchSingleShellSpecifier(spec, cmd);
+  }
+  if (mode === 'all') {
+    return allCmdParts.every((part) => matchSingleShellSpecifier(spec, part.command));
+  }
+  return allCmdParts.some((part) => matchSingleShellSpecifier(spec, part.command));
+}
+
+/**
+ * Extract the primary command binary name (basename, lowercased) from a shell command or specifier.
+ * Skips leading environment variable assignments and wrapper binaries (`env`, `sudo`, etc.).
+ * @param {string} segment
+ * @returns {{ binary: string | null, tokens: string[], cmdIndex: number }}
+ */
+export function extractShellCommandHead(segment) {
+  const tokens = tokenizeShellCommand(segment);
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      idx += 1;
+      continue;
+    }
+    const base = tok.split(/[\\/]/).pop().toLowerCase();
+    if (SHELL_WRAPPER_BINARIES.has(base)) {
+      idx += 1;
+      // Skip wrapper flags (e.g. sudo -u root, env -i)
+      while (idx < tokens.length && tokens[idx].startsWith('-')) {
+        const fl = tokens[idx];
+        idx += 1;
+        if ((base === 'sudo' && (fl === '-u' || fl === '-g')) || (base === 'env' && fl === '-u')) {
+          idx += 1;
+        }
+      }
+      if (base === 'timeout' && idx < tokens.length && /^[0-9]+(?:\.[0-9]+)?[smhd]?$/.test(tokens[idx])) {
+        idx += 1;
+      }
+      continue;
+    }
+    return { binary: base, tokens, cmdIndex: idx };
+  }
+  return { binary: null, tokens, cmdIndex: -1 };
+}
+
+/**
+ * Extract file paths read by shell utilities, interpreters, or input redirections (`< file`)
+ * across a single or compound shell command. Tracks preceding `cd <dir>` steps in `&&`/`;` chains.
+ *
+ * @param {string} commandRaw
+ * @returns {{
+ *   hasCompoundCd: boolean,
+ *   cdTargets: string[],
+ *   reads: Array<{ binary: string, target: string, resolvedTarget: string, segment: string, viaRedirect?: boolean, cwdFromCd?: string | null }>
+ * }}
+ */
+export function extractShellFileReadTargets(commandRaw) {
+  const segments = splitShellSegments(commandRaw, { includeSubstitutions: true });
+  const reads = [];
+  const cdTargets = [];
+  let currentCd = null;
+  let hasCompoundCd = false;
+
+  const FLAGS_WITH_VALUE = {
+    head: new Set(['-n', '-c', '--lines', '--bytes']),
+    tail: new Set(['-n', '-c', '--lines', '--bytes']),
+    grep: new Set(['-e', '-f', '-m', '-A', '-B', '-C', '--regexp', '--file', '--max-count']),
+    egrep: new Set(['-e', '-f', '-m', '-A', '-B', '-C']),
+    fgrep: new Set(['-e', '-f', '-m', '-A', '-B', '-C']),
+    rg: new Set(['-e', '-f', '-g', '-t', '-T', '-m', '-A', '-B', '-C', '--glob', '--type']),
+    sed: new Set(['-e', '-f', '--expression', '--file']),
+    awk: new Set(['-F', '-v', '-f']),
+    gawk: new Set(['-F', '-v', '-f']),
+    mawk: new Set(['-F', '-v', '-f']),
+    jq: new Set(['-f', '--arg', '--argjson', '--slurpfile', '--rawfile']),
+    cut: new Set(['-d', '-f', '-c', '-b'])
+  };
+
+  const FIRST_POS_IS_EXPR = new Set(['grep', 'egrep', 'fgrep', 'rg', 'sed', 'awk', 'gawk', 'mawk', 'jq', 'yq']);
+
+  const joinWithCd = (target, cdDir) => {
+    if (!cdDir || !target) return target;
+    if (target.startsWith('/') || target.startsWith('~') || /^[A-Za-z]:[\\/]/.test(target)) {
+      return target;
+    }
+    const base = cdDir.replace(/[\\/]+$/, '');
+    const rel = target.replace(/^\.[\\/]/, '');
+    return `${base}/${rel}`;
+  };
+
+  for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+    const segObj = segments[sIdx];
+    const seg = segObj.command;
+    // Pipes execute in subshells, so a previous `cd` in a pipe doesn't carry over cleanly
+    if (segObj.operatorBefore === '|' || segObj.operatorBefore === '|&') {
+      // keep currentCd as-is only if set before the pipeline; reset if previous segment was cd
+    }
+
+    const { binary, tokens, cmdIndex } = extractShellCommandHead(seg);
+    if (!binary || cmdIndex < 0) continue;
+
+    // Track `cd <dir>`
+    if (binary === 'cd') {
+      const targetArg = tokens.slice(cmdIndex + 1).find((t) => t && !t.startsWith('-') && t !== '>' && t !== '<');
+      if (targetArg) {
+        cdTargets.push(targetArg);
+        currentCd = targetArg;
+        if (segments.length > 1) hasCompoundCd = true;
+      }
+      continue;
+    }
+
+    // 1. Check input redirections `< file` on ANY command
+    for (let i = cmdIndex + 1; i < tokens.length - 1; i++) {
+      if (tokens[i] === '<' && tokens[i + 1] && !tokens[i + 1].startsWith('<')) {
+        const tgt = tokens[i + 1];
+        reads.push({
+          binary,
+          target: tgt,
+          resolvedTarget: joinWithCd(tgt, currentCd),
+          segment: seg,
+          viaRedirect: true,
+          cwdFromCd: currentCd
+        });
+      }
+    }
+
+    // 2. Direct file-reading utilities
+    if (SHELL_DIRECT_READ_BINARIES.has(binary)) {
+      const flagValSet = FLAGS_WITH_VALUE[binary] || new Set();
+      let hasExplicitExprFlag = false;
+      const positionals = [];
+
+      for (let i = cmdIndex + 1; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok === '<' || tok === '>' || tok === '>>') {
+          i += 1;
+          continue;
+        }
+        if (tok === '--') {
+          for (let j = i + 1; j < tokens.length; j++) {
+            if (tokens[j] === '<' || tokens[j] === '>' || tokens[j] === '>>') { j += 1; continue; }
+            positionals.push(tokens[j]);
+          }
+          break;
+        }
+        if (tok.startsWith('-') && tok.length > 1) {
+          if (tok === '-e' || tok === '-f' || tok === '--expression' || tok === '--file' || tok === '--regexp') {
+            hasExplicitExprFlag = true;
+          }
+          if (flagValSet.has(tok) && i + 1 < tokens.length) {
+            i += 1;
+          }
+          continue;
+        }
+        positionals.push(tok);
+      }
+
+      const fileArgs = (FIRST_POS_IS_EXPR.has(binary) && !hasExplicitExprFlag)
+        ? positionals.slice(1)
+        : (binary === 'cp' ? positionals.slice(0, -1) : positionals);
+
+      for (const f of fileArgs) {
+        if (!f || f === '-') continue;
+        reads.push({
+          binary,
+          target: f,
+          resolvedTarget: joinWithCd(f, currentCd),
+          segment: seg,
+          cwdFromCd: currentCd
+        });
+      }
+      continue;
+    }
+
+    // 3. Interpreters (`python -c "..."`, `node -e "..."`, `perl -pe ...`, `ruby -e ...`)
+    if (SHELL_INTERPRETER_BINARIES.has(binary)) {
+      let sawInline = false;
+      for (let i = cmdIndex + 1; i < tokens.length; i++) {
+        const tok = tokens[i];
+        if (tok === '<' || tok === '>' || tok === '>>') {
+          i += 1;
+          continue;
+        }
+        if (tok === '-c' || tok === '-e' || tok === '-E' || tok === '--eval') {
+          sawInline = true;
+          const code = tokens[i + 1] || '';
+          i += 1;
+          // Extract quoted path-like literals inside inline code (e.g. open('.env'), readFileSync("secrets/api.pem"))
+          const litRe = /['"]([^'"\s;]+)['"]/g;
+          let m;
+          while ((m = litRe.exec(code)) !== null) {
+            const candidate = m[1];
+            if (candidate.startsWith('.') || candidate.includes('/') || candidate.startsWith('~') || /\.[a-z0-9]{1,8}$/i.test(candidate)) {
+              reads.push({
+                binary,
+                target: candidate,
+                resolvedTarget: joinWithCd(candidate, currentCd),
+                segment: seg,
+                cwdFromCd: currentCd
+              });
+            }
+          }
+          continue;
+        }
+        if (tok.startsWith('-')) continue;
+        if (!sawInline || binary === 'perl' || binary === 'ruby') {
+          reads.push({
+            binary,
+            target: tok,
+            resolvedTarget: joinWithCd(tok, currentCd),
+            segment: seg,
+            cwdFromCd: currentCd
+          });
+        }
+      }
+    }
+  }
+
+  return { hasCompoundCd, cdTargets, reads };
 }
 
 /**

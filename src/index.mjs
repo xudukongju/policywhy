@@ -9,7 +9,9 @@ import { dryRunHook, buildOfficialHookPayload, buildSanitizedEnv, CLAUDE_STDOUT_
 import { generateHtmlReport } from './engine/report.mjs';
 import { createDemoWorkspace } from './engine/demo.mjs';
 
-export const VERSION = '0.1.0';
+import { splitShellCommands, splitShellSegments, extractShellFileReadTargets } from './utils/matcher.mjs';
+
+export const VERSION = '0.1.1';
 
 /**
  * Load all three agent policies (Claude Code, Codex CLI, Cursor) in strict read-only mode.
@@ -187,5 +189,8 @@ export {
   buildSanitizedEnv,
   CLAUDE_STDOUT_TRUNCATION_LIMIT,
   generateHtmlReport,
-  createDemoWorkspace
+  createDemoWorkspace,
+  splitShellCommands,
+  splitShellSegments,
+  extractShellFileReadTargets
 };
