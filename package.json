@@ -1,7 +1,7 @@
 {
   "name": "policywhy",
-  "version": "0.1.1",
-  "description": "Read-only permission & hook explainer, silent-trap auditor, sandboxed hook dry-runner, and cross-agent policy report generator for Claude Code, Codex CLI, and Cursor.",
+  "version": "0.2.0",
+  "description": "Read-only permission & hook explainer, 23 silent-trap auditor, declarative hook regression suite, cross-agent migrator, baseline generator, and GitHub Action for Claude Code, Codex CLI, and Cursor.",
   "type": "module",
   "license": "MIT",
   "author": "xudukongju",
@@ -39,6 +39,7 @@
     "src/",
     "LICENSE",
     "SECURITY.md",
+    "CHANGELOG.md",
     "README.md",
     "README.zh-CN.md"
   ],

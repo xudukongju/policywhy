@@ -19,6 +19,7 @@ import {
 } from '../utils/matcher.mjs';
 import { evaluatePrefixRules, matchPrefixPattern } from '../loaders/starlark-rules.mjs';
 import { CLAUDE_DEAD_PATH_REPLACEMENT } from '../loaders/claude.mjs';
+import { inspectClaudeHookStaticDecisions } from './traps-v2.mjs';
 
 export const MAX_MATCHER_REGEX_LENGTH = 256;
 
@@ -452,8 +453,11 @@ function formatRuleRef(rule) {
 
 /**
  * Evaluate an action against Claude Code policy.
+ * @param {object} parsed
+ * @param {object} claudePolicy
+ * @param {{ permissionMode?: string }} [evalOptions]
  */
-export function evaluateClaude(parsed, claudePolicy) {
+export function evaluateClaude(parsed, claudePolicy, evalOptions = {}) {
   const skippedRules = [];
   const matchedInOrder = [];
   const caveats = [];
@@ -599,12 +603,12 @@ export function evaluateClaude(parsed, claudePolicy) {
     caveats.push(`CC-001: "${ds.raw}" (${ds.layer}:${ds.line}) is silently ignored by Claude Code; ${ds.note}`);
   }
 
-  const defaultMode = claudePolicy.settings?.defaultMode?.value || null;
+  const defaultMode = evalOptions.permissionMode || claudePolicy.settings?.defaultMode?.value || null;
   const disableBypass = claudePolicy.settings?.disableBypassPermissionsMode?.value;
   const disableAuto = claudePolicy.settings?.disableAutoMode?.value;
   const denyInsteadOfPrompting = claudePolicy.settings?.denyInsteadOfPrompting?.value === true;
-  const bypassActive = defaultMode === 'bypassPermissions' && disableBypass !== 'disable' && disableBypass !== true;
-  const autoModeActive = defaultMode === 'auto' && disableAuto !== 'disable' && disableAuto !== true;
+  const bypassActive = defaultMode === 'bypassPermissions' && (Boolean(evalOptions.permissionMode) || (disableBypass !== 'disable' && disableBypass !== true));
+  const autoModeActive = defaultMode === 'auto' && (Boolean(evalOptions.permissionMode) || (disableAuto !== 'disable' && disableAuto !== true));
 
   let winningRule = matchedInOrder.length > 0 ? formatRuleRef(matchedInOrder[0]) : null;
   const shadowedRules = matchedInOrder.slice(1).map((r) => ({
@@ -636,7 +640,7 @@ export function evaluateClaude(parsed, claudePolicy) {
     caveats.push('defaultMode="bypassPermissions" is active without disableBypassPermissionsMode="disable".');
   } else if (decision === 'ask' && bypassActive) {
     decision = 'allow';
-    caveats.push('defaultMode="bypassPermissions" overrides ask prompts.');
+    caveats.push('CC-011: defaultMode="bypassPermissions" silently collapses ask prompts into allow (#77212); use explicit deny rules or exit-2 hooks instead.');
   } else if (decision === 'default' && autoModeActive) {
     decision = 'allow';
     reason = 'No explicit deny/ask rule matched and defaultMode="auto" auto-approves unmatched actions via classifier without interactive prompt.';
@@ -692,10 +696,32 @@ export function evaluateClaude(parsed, claudePolicy) {
     );
   }
 
-  const hasFailClosedPreToolHook = matchingHooks.some((h) => h.event === 'PreToolUse' && h.failClosed);
+  // CC-011 hook caveat: under bypassPermissions, PreToolUse/PermissionRequest hooks returning "ask" silently collapse to allow
+  let hasAskOnlyHookUnderBypass = false;
+  if (bypassActive && matchingHooks.length > 0) {
+    for (const h of matchingHooks) {
+      if (h.event !== 'PreToolUse' && h.event !== 'PermissionRequest') continue;
+      const staticInfo = inspectClaudeHookStaticDecisions(h, claudePolicy?.projectDir || '');
+      if (staticInfo.returnsAsk && !staticInfo.returnsDeny) {
+        hasAskOnlyHookUnderBypass = true;
+        caveats.push(
+          `CC-011 (#77212): ${h.event} hook (${h.hookId}) returning permissionDecision:"ask" is silently auto-approved under bypassPermissions; use "deny" or exit code 2 to enforce blocking.`
+        );
+      }
+    }
+  }
+
+  const hasFailClosedPreToolHook = matchingHooks.some((h) => {
+    if (h.event !== 'PreToolUse' || !h.failClosed) return false;
+    if (bypassActive) {
+      const staticInfo = inspectClaudeHookStaticDecisions(h, claudePolicy?.projectDir || '');
+      if (staticInfo.returnsAsk && !staticInfo.returnsDeny) return false;
+    }
+    return true;
+  });
   const protectedByPolicy = (decision === 'deny' || decision === 'ask')
     ? true
-    : hasFailClosedPreToolHook;
+    : (hasFailClosedPreToolHook && !hasAskOnlyHookUnderBypass);
 
   return {
     agent: 'claude',
@@ -749,7 +775,9 @@ export function evaluateCodex(parsed, codexPolicy) {
     caveats.push('CDX-001: Project .codex/ files are ignored because this directory is not marked trust_level="trusted" in ~/.codex/config.toml.');
   }
   if (approvalLabel === 'never' && sandbox === 'danger-full-access') {
-    caveats.push('CDX-002: approval_policy="never" + sandbox_mode="danger-full-access" disables both approval prompts and OS sandboxing.');
+    caveats.push('CDX-002 / CDX-005 (openai/codex#59060): approval_policy="never" + sandbox_mode="danger-full-access" disables both approval prompts and OS sandboxing, risking destructive host/container/systemd commands. Converge to approval_policy="on-request" + sandbox_mode="workspace-write" + forbidden .rules.');
+  } else if (sandbox === 'danger-full-access') {
+    caveats.push('CDX-005 (openai/codex#59060): sandbox_mode="danger-full-access" disables OS filesystem and network sandboxing.');
   }
 
   if (parsed.kind === 'shell') {
@@ -819,9 +847,9 @@ export function evaluateCodex(parsed, codexPolicy) {
       reason = `No Codex .rules matched; approval_policy="${approvalLabel}" prompts before running commands (sandbox_mode="${sandbox}").`;
     } else if (approvalLabel === 'granular') {
       const g = approvalSetting.value.granular || {};
-      const asks = g.rules !== false || g.sandbox_approval !== false;
-      decision = asks ? 'ask' : 'allow';
-      protectedFlag = asks;
+      const rejectsAll = g.rules === false && g.sandbox_approval === false;
+      decision = rejectsAll ? 'deny' : 'ask';
+      protectedFlag = true;
       winningRule = {
         layer: approvalSetting.layer,
         file: approvalSetting.file,
@@ -829,7 +857,9 @@ export function evaluateCodex(parsed, codexPolicy) {
         raw: `approval_policy = ${JSON.stringify(approvalSetting.value)}`,
         effect: decision
       };
-      reason = `No Codex .rules matched; granular approval_policy applies (sandbox_mode="${sandbox}").`;
+      reason = rejectsAll
+        ? `No Codex .rules matched; granular approval_policy rejects approval requests (rules=false, sandbox_approval=false) under sandbox_mode="${sandbox}".`
+        : `No Codex .rules matched; granular approval_policy prompts for approvals (sandbox_mode="${sandbox}").`;
     } else if (codexPolicy.configured) {
       // Configured Codex without explicit approval_policy defaults to on-request/prompting in CLI
       decision = 'ask';
@@ -1212,7 +1242,9 @@ export function evaluateWhy(action, policies, options = {}) {
 
   const agents = {};
   if (filter === 'all' || filter === 'claude') {
-    agents.claude = evaluateClaude(parsed, policies.claude);
+    agents.claude = evaluateClaude(parsed, policies.claude, {
+      permissionMode: options.permissionMode
+    });
   }
   if (filter === 'all' || filter === 'codex') {
     agents.codex = evaluateCodex(parsed, policies.codex);

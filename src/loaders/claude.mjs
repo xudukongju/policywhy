@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseJsonWithLocations, getJsonNode, getJsonLine } from '../utils/json-locator.mjs';
 import { computeHookId } from '../utils/hook-id.mjs';
+import { collectMcpServerRecords } from '../utils/mcp-inspect.mjs';
 
 export const CLAUDE_KNOWN_HOOK_EVENTS = new Set([
   'PreToolUse',
@@ -180,8 +181,20 @@ export function loadClaudePolicy(projectDir, options = {}) {
     defaultMode: null,
     disableBypassPermissionsMode: null,
     disableAutoMode: null,
-    denyInsteadOfPrompting: null
+    denyInsteadOfPrompting: null,
+    dangerouslyDisableSandbox: null
   };
+  const sandbox = {
+    enabled: null,
+    allowUnsandboxedCommands: null,
+    dangerouslyDisableSandbox: null,
+    autoAllowBashIfSandboxed: null,
+    excludedCommands: [],
+    allowWrite: [],
+    denyWrite: [],
+    denyWithinAllow: []
+  };
+  const mcpServers = [];
 
   for (const spec of layerSpecs) {
     const layer = readJsonLayer(spec.file, {
@@ -257,7 +270,8 @@ export function loadClaudePolicy(projectDir, options = {}) {
         ['defaultMode', ['permissions', 'defaultMode']],
         ['disableBypassPermissionsMode', ['permissions', 'disableBypassPermissionsMode']],
         ['disableAutoMode', ['permissions', 'disableAutoMode']],
-        ['denyInsteadOfPrompting', ['permissions', 'denyInsteadOfPrompting']]
+        ['denyInsteadOfPrompting', ['permissions', 'denyInsteadOfPrompting']],
+        ['dangerouslyDisableSandbox', ['permissions', 'dangerouslyDisableSandbox']]
       ];
       for (const [key, jsonPath] of scalarPaths) {
         // Also support top-level fallback for flags like disableBypassPermissionsMode / disableAutoMode
@@ -276,6 +290,74 @@ export function loadClaudePolicy(projectDir, options = {}) {
             line: getJsonLine(layer.ast, actualPath, 1)
           };
         }
+      }
+
+      // Sandbox configuration (enabled, allowUnsandboxedCommands, dangerouslyDisableSandbox, excludedCommands, filesystem allowWrite/denyWrite/denyWithinAllow)
+      if (layer.data.sandbox && typeof layer.data.sandbox === 'object' && !Array.isArray(layer.data.sandbox)) {
+        const sb = layer.data.sandbox;
+        for (const sbKey of ['enabled', 'allowUnsandboxedCommands', 'dangerouslyDisableSandbox', 'autoAllowBashIfSandboxed']) {
+          if (sb[sbKey] !== undefined && sandbox[sbKey] === null) {
+            sandbox[sbKey] = {
+              value: sb[sbKey],
+              layer: spec.name,
+              layerRank: spec.rank,
+              file: layer.file,
+              line: getJsonLine(layer.ast, ['sandbox', sbKey], 1)
+            };
+          }
+        }
+        if (Array.isArray(sb.excludedCommands)) {
+          const arrNode = getJsonNode(layer.ast, ['sandbox', 'excludedCommands']);
+          for (let i = 0; i < sb.excludedCommands.length; i++) {
+            const cmdVal = sb.excludedCommands[i];
+            if (typeof cmdVal !== 'string' || !cmdVal.trim()) continue;
+            sandbox.excludedCommands.push({
+              command: cmdVal.trim(),
+              layer: spec.name,
+              layerRank: spec.rank,
+              file: layer.file,
+              line: arrNode?.items?.[i]?.line || getJsonLine(layer.ast, ['sandbox', 'excludedCommands'], 1)
+            });
+          }
+        }
+        const collectSandboxPathArray = (targetArr, basePath, arrVal) => {
+          if (!Array.isArray(arrVal)) return;
+          const arrNode = getJsonNode(layer.ast, basePath);
+          for (let i = 0; i < arrVal.length; i++) {
+            const pVal = arrVal[i];
+            if (typeof pVal !== 'string' || !pVal.trim()) continue;
+            targetArr.push({
+              path: pVal.trim(),
+              layer: spec.name,
+              layerRank: spec.rank,
+              settingsDir: spec.settingsDir,
+              file: layer.file,
+              line: arrNode?.items?.[i]?.line || getJsonLine(layer.ast, basePath, 1)
+            });
+          }
+        };
+        const fsObj = sb.filesystem && typeof sb.filesystem === 'object' && !Array.isArray(sb.filesystem)
+          ? sb.filesystem
+          : null;
+        if (fsObj) {
+          collectSandboxPathArray(sandbox.allowWrite, ['sandbox', 'filesystem', 'allowWrite'], fsObj.allowWrite);
+          collectSandboxPathArray(sandbox.denyWrite, ['sandbox', 'filesystem', 'denyWrite'], fsObj.denyWrite);
+          collectSandboxPathArray(sandbox.denyWithinAllow, ['sandbox', 'filesystem', 'denyWithinAllow'], fsObj.denyWithinAllow);
+        }
+        // Also support shorthand sandbox.allowWrite / sandbox.denyWrite / sandbox.denyWithinAllow
+        collectSandboxPathArray(sandbox.allowWrite, ['sandbox', 'allowWrite'], sb.allowWrite);
+        collectSandboxPathArray(sandbox.denyWrite, ['sandbox', 'denyWrite'], sb.denyWrite);
+        collectSandboxPathArray(sandbox.denyWithinAllow, ['sandbox', 'denyWithinAllow'], sb.denyWithinAllow);
+      }
+
+      // Inline mcpServers inside settings files (if present)
+      if (layer.data.mcpServers && typeof layer.data.mcpServers === 'object' && !Array.isArray(layer.data.mcpServers)) {
+        mcpServers.push(...collectMcpServerRecords(layer.data.mcpServers, {
+          agent: 'claude',
+          layer: spec.name,
+          file: layer.file,
+          getLine: (srvName) => getJsonLine(layer.ast, ['mcpServers', srvName], 1)
+        }));
       }
 
       // Hooks
@@ -329,6 +411,54 @@ export function loadClaudePolicy(projectDir, options = {}) {
     layers.push(layerSummary);
   }
 
+  // Dedicated MCP config files (.mcp.json, .claude/.mcp.json, ~/.claude/.mcp.json) — loaded only when present
+  const mcpCandidates = [
+    { name: 'project_mcp', label: 'Project MCP Config (.mcp.json)', rank: 4, scope: 'project', file: path.join(absProject, '.mcp.json') },
+    { name: 'project_claude_mcp', label: 'Project Claude MCP (.claude/.mcp.json)', rank: 4, scope: 'project', file: path.join(absProject, '.claude', '.mcp.json') },
+    includeUser
+      ? { name: 'user_mcp', label: 'User Claude MCP (~/.claude/.mcp.json)', rank: 5, scope: 'user', file: path.join(userConfigDir, '.mcp.json') }
+      : null
+  ].filter(Boolean);
+
+  for (const mSpec of mcpCandidates) {
+    if (!mSpec.file || !fs.existsSync(mSpec.file)) continue;
+    const mLayer = readJsonLayer(mSpec.file, {
+      agent: 'claude',
+      layer: mSpec.name,
+      label: mSpec.label,
+      rank: mSpec.rank,
+      scope: mSpec.scope
+    });
+    let serverCount = 0;
+    if (mLayer.active && mLayer.data) {
+      const srvMap = mLayer.data.mcpServers && typeof mLayer.data.mcpServers === 'object' && !Array.isArray(mLayer.data.mcpServers)
+        ? mLayer.data.mcpServers
+        : null;
+      if (srvMap) {
+        const recs = collectMcpServerRecords(srvMap, {
+          agent: 'claude',
+          layer: mSpec.name,
+          file: mLayer.file,
+          getLine: (srvName) => getJsonLine(mLayer.ast, ['mcpServers', srvName], 1)
+        });
+        mcpServers.push(...recs);
+        serverCount = recs.length;
+      }
+    }
+    layers.push({
+      agent: 'claude',
+      layer: mSpec.name,
+      label: mSpec.label,
+      rank: mSpec.rank,
+      scope: mSpec.scope,
+      file: mLayer.file,
+      status: mLayer.status,
+      active: mLayer.active,
+      error: mLayer.error,
+      mcpServerCount: serverCount
+    });
+  }
+
   const configured = layers.some((l) => l.active);
 
   return {
@@ -340,6 +470,8 @@ export function loadClaudePolicy(projectDir, options = {}) {
     rules,
     additionalDirectories,
     settings,
+    sandbox,
+    mcpServers,
     hooks
   };
 }

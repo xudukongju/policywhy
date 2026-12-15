@@ -10,7 +10,21 @@ import {
   dryRunHook,
   generateHtmlReport,
   createDemoWorkspace,
-  SEVERITY_RANK
+  SEVERITY_RANK,
+  parseHookSuiteFile,
+  createDemoHookSuiteWorkspace,
+  runHookSuite,
+  formatHookSuiteText,
+  migratePolicies,
+  formatMigrateText,
+  generateBaseline,
+  formatBaselineText,
+  safeWriteBaselineFile,
+  formatAuditMarkdown,
+  formatWhyMarkdown,
+  formatHookSuiteMarkdown,
+  formatMigrateMarkdown,
+  formatBaselineMarkdown
 } from '../src/index.mjs';
 import { startServer } from '../src/server.mjs';
 import { redactText } from '../src/utils/redact.mjs';
@@ -18,28 +32,39 @@ import { redactText } from '../src/utils/redact.mjs';
 const HELP_TEXT = `policywhy v${VERSION} — Read-only permission & hook explainer for Claude Code, Codex CLI, and Cursor
 
 Usage:
-  policywhy [ui] [dir] [options]            Launch local 127.0.0.1 web inspector (default port 4319)
-  policywhy audit|scan [dir] [options]      Audit layers, 18 silent traps, and 11-probe matrix
-  policywhy why <action> [dir] [options]    Explain how an action resolves across all 3 agents
-  policywhy hook-test [dir] [options]       Preview official 2026 hook payloads (add --run to dry-run)
-  policywhy report [dir] --out <file>       Generate a standalone zero-script redacted HTML report
+  policywhy [ui] [dir] [options]                 Launch local 127.0.0.1 web inspector (default port 4319)
+  policywhy audit|scan [dir] [options]           Audit layers, 23 silent traps, MCP endpoints, and 11-probe matrix
+  policywhy why <action> [dir] [options]         Explain how an action resolves across all 3 agents
+  policywhy hook-test [dir] [options]            Preview official 2026 hook payloads (add --run to dry-run)
+  policywhy hook-suite [suite.json] [options]    Run declarative hook & policy regression suite (--demo for 60s matrix)
+  policywhy migrate --from A --to B [options]    Read-only cross-agent migration table (lossless/degraded/untranslatable)
+  policywhy baseline [options]                   Generate minimal-privilege baseline configs (stdout by default)
+  policywhy report [dir] --out <file>            Generate a standalone zero-script redacted HTML report
 
 Options:
-  --cwd <dir>                  Target project directory (alternative to positional [dir])
-  --demo                       Run against a built-in temporary multi-agent sandbox
-  --json                       Output structured JSON
-  --ci                         CI gate mode (exits 1 if traps >= --fail-on, default: high)
+  --cwd <dir>                           Target project directory (alternative to positional [dir])
+  --demo                                Run against a built-in temporary multi-agent sandbox
+  --json                                Output structured JSON (alias for --format json)
+  --format <text|json|md>               Output format (md produces GitHub Step Summary / PR-safe Markdown)
+  --ci                                  CI gate mode (exits 1 if traps >= --fail-on, default: high)
   --fail-on <critical|high|medium|low>  Severity threshold for non-zero exit code
-  --no-user                    Skip user home-directory configs (~/.claude, ~/.codex, ~/.cursor)
-  --claude-settings <file>     Include a Claude CLI-layer settings JSON file
-  --run                        Execute discovered command hooks in sanitized sandbox (hook-test)
-  --hook <hookId>              Run/preview a specific hookId (hook-test)
-  --timeout <ms>               Hook dry-run timeout cap override in ms (max 30000)
-  --out <file>                 Output HTML file path (report)
-  --port <n>                   HTTP port for ui mode (default 4319)
-  --no-open                    Do not auto-open browser in ui mode
-  -v, --version                Print version
-  -h, --help                   Show this help
+  --no-user                             Skip user home-directory configs (~/.claude, ~/.codex, ~/.cursor)
+  --claude-settings <file>              Include a Claude CLI-layer settings JSON file
+  --run                                 Execute registered local command hooks in sanitized sandbox (hook-test / hook-suite)
+  --hook <hookId>                       Run/preview a specific hookId (hook-test)
+  --suite <file>                        Declarative hook suite JSON path (hook-suite)
+  --mode <default|bypassPermissions|acceptEdits|auto>  Permission mode override (hook-suite / why)
+  --fail-fast                           Stop hook-suite after first failed case
+  --from <claude|codex|cursor>          Source agent for migrate (default: claude)
+  --to <claude|codex|cursor>            Target agent for migrate
+  --target <claude|codex|cursor|all>    Target agent for baseline (default: all)
+  --profile <safe-readonly|standard-dev|ci-strict|standard|strict>  Security profile for baseline (default: standard-dev)
+  --timeout <ms>                        Hook dry-run timeout cap override in ms (max 30000)
+  --out <file>                          New output file path (report/baseline: refuses overwrite, symlinks, traversal, and agent dirs)
+  --port <n>                            HTTP port for ui mode (default 4319)
+  --no-open                             Do not auto-open browser in ui mode
+  -v, --version                         Print version
+  -h, --help                            Show this help
 `;
 
 function parseArgs(argv) {
@@ -48,12 +73,20 @@ function parseArgs(argv) {
     cwd: null,
     demo: false,
     json: false,
+    format: null,
     ci: false,
     failOn: null,
     includeUser: true,
     claudeSettings: null,
     run: false,
     hook: null,
+    suite: null,
+    mode: null,
+    failFast: false,
+    from: null,
+    to: null,
+    target: null,
+    profile: null,
     timeout: null,
     out: null,
     port: undefined,
@@ -70,9 +103,12 @@ function parseArgs(argv) {
     else if (arg.startsWith('--cwd=')) flags.cwd = arg.slice('--cwd='.length);
     else if (arg === '--demo') flags.demo = true;
     else if (arg === '--json') flags.json = true;
+    else if (arg === '--format' && i + 1 < argv.length) flags.format = argv[++i].toLowerCase();
+    else if (arg.startsWith('--format=')) flags.format = arg.slice('--format='.length).toLowerCase();
     else if (arg === '--ci') flags.ci = true;
     else if (arg === '--no-user') flags.includeUser = false;
     else if (arg === '--run') flags.run = true;
+    else if (arg === '--fail-fast') flags.failFast = true;
     else if (arg === '--no-open') flags.noOpen = true;
     else if (arg === '--fail-on' && i + 1 < argv.length) flags.failOn = argv[++i].toLowerCase();
     else if (arg.startsWith('--fail-on=')) flags.failOn = arg.slice('--fail-on='.length).toLowerCase();
@@ -80,6 +116,18 @@ function parseArgs(argv) {
     else if (arg.startsWith('--claude-settings=')) flags.claudeSettings = arg.slice('--claude-settings='.length);
     else if (arg === '--hook' && i + 1 < argv.length) flags.hook = argv[++i];
     else if (arg.startsWith('--hook=')) flags.hook = arg.slice('--hook='.length);
+    else if (arg === '--suite' && i + 1 < argv.length) flags.suite = argv[++i];
+    else if (arg.startsWith('--suite=')) flags.suite = arg.slice('--suite='.length);
+    else if (arg === '--mode' && i + 1 < argv.length) flags.mode = argv[++i];
+    else if (arg.startsWith('--mode=')) flags.mode = arg.slice('--mode='.length);
+    else if (arg === '--from' && i + 1 < argv.length) flags.from = argv[++i].toLowerCase();
+    else if (arg.startsWith('--from=')) flags.from = arg.slice('--from='.length).toLowerCase();
+    else if (arg === '--to' && i + 1 < argv.length) flags.to = argv[++i].toLowerCase();
+    else if (arg.startsWith('--to=')) flags.to = arg.slice('--to='.length).toLowerCase();
+    else if (arg === '--target' && i + 1 < argv.length) flags.target = argv[++i].toLowerCase();
+    else if (arg.startsWith('--target=')) flags.target = arg.slice('--target='.length).toLowerCase();
+    else if (arg === '--profile' && i + 1 < argv.length) flags.profile = argv[++i].toLowerCase();
+    else if (arg.startsWith('--profile=')) flags.profile = arg.slice('--profile='.length).toLowerCase();
     else if (arg === '--timeout' && i + 1 < argv.length) flags.timeout = Number(argv[++i]);
     else if (arg.startsWith('--timeout=')) flags.timeout = Number(arg.slice('--timeout='.length));
     else if (arg === '--out' && i + 1 < argv.length) flags.out = argv[++i];
@@ -94,6 +142,17 @@ function parseArgs(argv) {
   }
 
   return { positionals, flags };
+}
+
+function resolveOutputFormat(flags) {
+  if (flags.format) {
+    if (flags.format === 'markdown') return 'md';
+    if (flags.format === 'text' || flags.format === 'json' || flags.format === 'md') {
+      return flags.format;
+    }
+    throw new Error(`Invalid --format value "${flags.format}". Use text, json, or md.`);
+  }
+  return flags.json ? 'json' : 'text';
 }
 
 function openBrowser(url) {
@@ -250,7 +309,9 @@ async function main() {
     return;
   }
 
-  const KNOWN_SUBCOMMANDS = new Set(['ui', 'audit', 'scan', 'why', 'hook-test', 'report']);
+  const KNOWN_SUBCOMMANDS = new Set([
+    'ui', 'audit', 'scan', 'why', 'hook-test', 'hook-suite', 'migrate', 'baseline', 'report'
+  ]);
   let subcommand = 'ui';
   let rest = positionals;
   if (positionals.length > 0 && KNOWN_SUBCOMMANDS.has(positionals[0])) {
@@ -258,16 +319,23 @@ async function main() {
     rest = positionals.slice(1);
   }
 
-  // Prepare demo sandbox if --demo
+  const outFormat = resolveOutputFormat(flags);
+
+  // Prepare demo sandbox if --demo (hook-suite --demo uses its own specialized demo workspace)
   let demoCtx = null;
+  let hookDemoCtx = null;
   const cleanupDemo = () => {
     if (demoCtx) {
       demoCtx.cleanup();
       demoCtx = null;
     }
+    if (hookDemoCtx) {
+      hookDemoCtx.cleanup();
+      hookDemoCtx = null;
+    }
   };
 
-  if (flags.demo) {
+  if (flags.demo && subcommand !== 'hook-suite') {
     demoCtx = createDemoWorkspace();
   }
 
@@ -298,19 +366,21 @@ async function main() {
     if (subcommand === 'audit' || subcommand === 'scan') {
       const { projectDir, auditOptions } = resolveContext(rest[0]);
       const audit = auditWorkspace(projectDir, auditOptions);
-      if (flags.json) {
+      if (outFormat === 'json') {
         process.stdout.write(JSON.stringify(serializeAuditForApi(audit), null, 2) + '\n');
+      } else if (outFormat === 'md') {
+        process.stdout.write(formatAuditMarkdown(audit));
       } else {
         process.stdout.write(formatAuditText(audit));
       }
 
       const failThreshold = flags.failOn || (flags.ci ? 'high' : null);
       if (failThreshold) {
-        const minRank = SEVERITY_RANK[failThreshold];
-        if (!minRank) {
+        if (!Object.hasOwn(SEVERITY_RANK, failThreshold) || typeof SEVERITY_RANK[failThreshold] !== 'number') {
           throw new Error(`Invalid --fail-on value "${failThreshold}". Use critical, high, medium, or low.`);
         }
-        const triggered = audit.traps.some((t) => (SEVERITY_RANK[t.severity] || 0) >= minRank);
+        const minRank = SEVERITY_RANK[failThreshold];
+        const triggered = audit.traps.some((t) => (Object.hasOwn(SEVERITY_RANK, t.severity) ? SEVERITY_RANK[t.severity] : 0) >= minRank);
         if (triggered) process.exitCode = 1;
       }
       return;
@@ -323,11 +393,106 @@ async function main() {
       }
       const { projectDir, auditOptions } = resolveContext(rest[1]);
       const audit = auditWorkspace(projectDir, auditOptions);
-      const whyRes = evaluateWhy(action, audit.policies);
-      if (flags.json) {
+      const whyRes = evaluateWhy(action, audit.policies, {
+        permissionMode: flags.mode || undefined
+      });
+      if (outFormat === 'json') {
         process.stdout.write(JSON.stringify(whyRes, null, 2) + '\n');
+      } else if (outFormat === 'md') {
+        process.stdout.write(formatWhyMarkdown(whyRes, audit.workspace));
       } else {
         process.stdout.write(formatWhyText(whyRes, audit.workspace));
+      }
+      return;
+    }
+
+    if (subcommand === 'hook-suite') {
+      let suiteSpec;
+      let projectDir;
+      let auditOptions;
+
+      if (flags.demo) {
+        hookDemoCtx = createDemoHookSuiteWorkspace();
+        suiteSpec = hookDemoCtx.suite;
+        projectDir = hookDemoCtx.projectDir;
+        auditOptions = hookDemoCtx.auditOptions;
+      } else {
+        const ctx = resolveContext(null);
+        projectDir = ctx.projectDir;
+        auditOptions = ctx.auditOptions;
+        const suiteArg = flags.suite || rest[0] || path.join(projectDir, 'policywhy-hooks.json');
+        suiteSpec = parseHookSuiteFile(suiteArg);
+      }
+
+      const audit = auditWorkspace(projectDir, auditOptions);
+      const suiteRes = await runHookSuite(suiteSpec, {
+        audit,
+        projectDir,
+        runHooks: flags.run,
+        modeOverride: flags.mode || null,
+        failFast: flags.failFast,
+        timeoutMs: flags.timeout || undefined,
+        demo: flags.demo
+      });
+
+      if (outFormat === 'json') {
+        process.stdout.write(JSON.stringify(suiteRes, null, 2) + '\n');
+      } else if (outFormat === 'md') {
+        process.stdout.write(formatHookSuiteMarkdown(suiteRes, audit.workspace));
+      } else {
+        process.stdout.write(formatHookSuiteText(suiteRes, audit.workspace));
+      }
+
+      if (!suiteRes.passed) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    if (subcommand === 'migrate') {
+      const fromAgent = flags.from || 'claude';
+      const toAgent = flags.to;
+      if (!toAgent) {
+        throw new Error('Missing required --to <codex|cursor|claude> option. Example: policywhy migrate --from claude --to codex');
+      }
+      const { projectDir, auditOptions } = resolveContext(rest[0]);
+      const audit = auditWorkspace(projectDir, auditOptions);
+      const migRes = migratePolicies(audit.policies, { from: fromAgent, to: toAgent });
+
+      if (outFormat === 'json') {
+        process.stdout.write(JSON.stringify(migRes, null, 2) + '\n');
+      } else if (outFormat === 'md') {
+        process.stdout.write(formatMigrateMarkdown(migRes, audit.workspace));
+      } else {
+        process.stdout.write(formatMigrateText(migRes, audit.workspace));
+      }
+      return;
+    }
+
+    if (subcommand === 'baseline') {
+      const baseline = generateBaseline({
+        target: flags.target || 'all',
+        profile: flags.profile || 'standard-dev'
+      });
+
+      let rendered;
+      if (outFormat === 'json') {
+        rendered = JSON.stringify(baseline, null, 2) + '\n';
+      } else if (outFormat === 'md') {
+        rendered = formatBaselineMarkdown(baseline);
+      } else {
+        rendered = formatBaselineText(baseline);
+      }
+
+      if (flags.out) {
+        const written = safeWriteBaselineFile(flags.out, rendered, { cwd: flags.cwd || process.cwd() });
+        if (outFormat === 'json') {
+          process.stdout.write(JSON.stringify({ written: true, ...written, target: baseline.target, profile: baseline.profile }, null, 2) + '\n');
+        } else {
+          process.stdout.write(`Wrote ${baseline.target}/${baseline.profile} baseline to ${written.outPath} (${written.bytes} bytes)\n`);
+        }
+      } else {
+        process.stdout.write(rendered);
       }
       return;
     }
@@ -356,7 +521,7 @@ async function main() {
           line: h.line,
           defaultPayload: h.defaultPayload
         }));
-        if (flags.json) {
+        if (outFormat === 'json') {
           process.stdout.write(JSON.stringify({ mode: 'preview', hooks: preview }, null, 2) + '\n');
         } else {
           process.stdout.write(formatHookTestText(preview, false, audit.workspace));
@@ -368,12 +533,13 @@ async function main() {
       for (const h of hooks) {
         const res = await dryRunHook(h, {
           cwd: projectDir,
+          permissionMode: flags.mode || undefined,
           timeoutMs: flags.timeout || undefined
         });
         runResults.push(res);
       }
 
-      if (flags.json) {
+      if (outFormat === 'json') {
         process.stdout.write(JSON.stringify({ mode: 'run', results: runResults }, null, 2) + '\n');
       } else {
         process.stdout.write(formatHookTestText(runResults, true, audit.workspace));
@@ -389,13 +555,11 @@ async function main() {
         projectDir: audit.workspace.projectDir
       });
       if (flags.out && flags.out !== '-') {
-        const outPath = path.resolve(flags.out);
-        fs.mkdirSync(path.dirname(outPath), { recursive: true });
-        fs.writeFileSync(outPath, report.html, 'utf8');
-        if (flags.json) {
-          process.stdout.write(JSON.stringify({ outPath, ...report.stats }, null, 2) + '\n');
+        const written = safeWriteBaselineFile(flags.out, report.html, { cwd: process.cwd() });
+        if (outFormat === 'json') {
+          process.stdout.write(JSON.stringify({ outPath: written.outPath, ...report.stats }, null, 2) + '\n');
         } else {
-          process.stdout.write(`Wrote redacted zero-script HTML report to ${outPath} (${report.stats.bytes} bytes)\n`);
+          process.stdout.write(`Wrote redacted zero-script HTML report to ${written.outPath} (${report.stats.bytes} bytes)\n`);
         }
       } else {
         process.stdout.write(report.html);

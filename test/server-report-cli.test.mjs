@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { startServer } from '../src/server.mjs';
 import { createDemoWorkspace } from '../src/engine/demo.mjs';
 import { generateHtmlReport } from '../src/engine/report.mjs';
-import { auditWorkspace } from '../src/index.mjs';
+import { VERSION, auditWorkspace } from '../src/index.mjs';
 import { redactText } from '../src/utils/redact.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -170,7 +170,7 @@ test('HTTP server security defense (Host, Origin, Sec-Fetch-Site, CSRF token, Co
     });
     assert.equal(auditRes.status, 200);
     const auditJson = JSON.parse(auditRes.body);
-    assert.equal(auditJson.version, '0.1.1');
+    assert.equal(auditJson.version, VERSION);
     assert.equal(auditJson.matrix.length, 11);
     assert.ok(auditJson.traps.length >= 10);
     assert.ok(auditJson.hooks.length >= 3);
@@ -323,7 +323,7 @@ test('CLI end-to-end: --demo (audit, scan alias, --cwd, why, hook-test preview &
       { encoding: 'utf8' }
     );
     const cwdJson = JSON.parse(cwdOut);
-    assert.equal(cwdJson.version, '0.1.1');
+    assert.equal(cwdJson.version, VERSION);
     assert.equal(cwdJson.matrix.length, 11);
     const writeEnvProbe = cwdJson.matrix.find((r) => r.action === 'Write(.env)');
     assert.equal(writeEnvProbe.agents.claude.decision, 'deny');

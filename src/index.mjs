@@ -8,10 +8,33 @@ import { detectTraps, buildCrossAgentMatrix, SEVERITY_RANK, STANDARD_HIGH_RISK_P
 import { dryRunHook, buildOfficialHookPayload, buildSanitizedEnv, CLAUDE_STDOUT_TRUNCATION_LIMIT } from './engine/hook-runner.mjs';
 import { generateHtmlReport } from './engine/report.mjs';
 import { createDemoWorkspace } from './engine/demo.mjs';
+import {
+  parseHookSuiteFile,
+  createDemoHookSuiteWorkspace,
+  runHookSuite,
+  formatHookSuiteText,
+  normalizeDecision
+} from './engine/hook-suite.mjs';
+import { migratePolicies, formatMigrateText } from './engine/migrate.mjs';
+import {
+  generateBaseline,
+  formatBaselineText,
+  safeWriteBaselineFile
+} from './engine/baseline.mjs';
+import {
+  escapeMarkdownCell,
+  escapeMarkdownText,
+  safeCodeSpan,
+  formatAuditMarkdown,
+  formatWhyMarkdown,
+  formatHookSuiteMarkdown,
+  formatMigrateMarkdown,
+  formatBaselineMarkdown
+} from './engine/markdown.mjs';
 
 import { splitShellCommands, splitShellSegments, extractShellFileReadTargets } from './utils/matcher.mjs';
 
-export const VERSION = '0.1.1';
+export const VERSION = '0.2.0';
 
 /**
  * Load all three agent policies (Claude Code, Codex CLI, Cursor) in strict read-only mode.
@@ -64,6 +87,12 @@ export function auditWorkspace(projectDir, options = {}) {
     defaultPayload: buildOfficialHookPayload(h, { cwd: absProject })
   }));
 
+  const mcpServers = [
+    ...(policies.claude.mcpServers || []),
+    ...(policies.codex.mcpServers || []),
+    ...(policies.cursor.mcpServers || [])
+  ];
+
   const severityCounts = { critical: 0, high: 0, medium: 0, low: 0 };
   for (const t of traps) {
     if (severityCounts[t.severity] !== undefined) severityCounts[t.severity] += 1;
@@ -96,6 +125,7 @@ export function auditWorkspace(projectDir, options = {}) {
       configuredAgents,
       layerCounts,
       hookCount: hooks.length,
+      mcpServerCount: mcpServers.length,
       matrixGaps,
       matrixTotal: matrix.length,
       codexProjectTrusted: policies.codex.projectTrust.trusted
@@ -141,6 +171,7 @@ export function auditWorkspace(projectDir, options = {}) {
     traps,
     matrix,
     hooks,
+    mcpServers,
     rules: {
       claude: policies.claude.rules,
       codex: {
@@ -190,6 +221,24 @@ export {
   CLAUDE_STDOUT_TRUNCATION_LIMIT,
   generateHtmlReport,
   createDemoWorkspace,
+  parseHookSuiteFile,
+  createDemoHookSuiteWorkspace,
+  runHookSuite,
+  formatHookSuiteText,
+  normalizeDecision,
+  migratePolicies,
+  formatMigrateText,
+  generateBaseline,
+  formatBaselineText,
+  safeWriteBaselineFile,
+  escapeMarkdownCell,
+  escapeMarkdownText,
+  safeCodeSpan,
+  formatAuditMarkdown,
+  formatWhyMarkdown,
+  formatHookSuiteMarkdown,
+  formatMigrateMarkdown,
+  formatBaselineMarkdown,
   splitShellCommands,
   splitShellSegments,
   extractShellFileReadTargets

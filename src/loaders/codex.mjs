@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseToml } from './toml.mjs';
+import { parseToml, TomlParseError } from './toml.mjs';
 import { parseStarlarkRules, runStarlarkSelfTests } from './starlark-rules.mjs';
+import { collectMcpServerRecords } from '../utils/mcp-inspect.mjs';
 
 function canonicalPath(p) {
   const abs = path.resolve(p);
@@ -125,14 +126,20 @@ function loadTomlFile(filePath, meta) {
     const parsed = parseToml(raw);
     return { ...meta, file: filePath, status: 'loaded', active: true, parsed, error: null, errorLine: null };
   } catch (err) {
+    const errLine = typeof err?.line === 'number' ? err.line : 1;
+    const errCol = typeof err?.column === 'number' ? err.column : 1;
+    // Only surface structured TomlParseError messages (already value-free) or generic category
+    const safeError = err instanceof TomlParseError
+      ? err.message
+      : `TOML parse error (line ${errLine}, col ${errCol})`;
     return {
       ...meta,
       file: filePath,
       status: 'parse_error',
       active: false,
       parsed: null,
-      error: err instanceof Error ? err.message : String(err),
-      errorLine: typeof err?.line === 'number' ? err.line : 1
+      error: safeError,
+      errorLine: errLine
     };
   }
 }
@@ -342,6 +349,26 @@ export function loadCodexPolicy(projectDir, options = {}) {
   const sandboxMode = pickSetting('sandbox_mode');
   const sandboxWorkspaceWrite = pickSetting('sandbox_workspace_write');
 
+  // Extract MCP servers from active Codex configs ([mcp_servers.<name>])
+  const mcpServers = [];
+  const seenMcpNames = new Set();
+  for (const cfg of effectiveConfigs) {
+    const rawMap = cfg.parsed.data.mcp_servers;
+    if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) continue;
+    const recs = collectMcpServerRecords(rawMap, {
+      agent: 'codex',
+      layer: cfg.layer,
+      file: cfg.file,
+      getLine: (srvName) => cfg.parsed.getLine(['mcp_servers', srvName, 'url'], cfg.parsed.getLine(['mcp_servers', srvName], 1))
+    });
+    for (const r of recs) {
+      if (!seenMcpNames.has(r.name)) {
+        seenMcpNames.add(r.name);
+        mcpServers.push(r);
+      }
+    }
+  }
+
   // Collect active & ignored rules
   const prefixRules = [];
   const ignoredPrefixRules = [];
@@ -386,6 +413,38 @@ export function loadCodexPolicy(projectDir, options = {}) {
   );
   const configured = layers.some((l) => l.active || l.status === 'ignored_untrusted' || l.status === 'parse_error');
 
+  // Also extract repository-declared project settings when .codex/config.toml exists
+  // but is currently untrusted (e.g. CI with includeUser:false), so repo-declared
+  // critical hazards are still surfaced separately from effective local runtime state.
+  let declaredProject = null;
+  if (rawProjectCfg.status === 'ignored_untrusted' && rawProjectCfg.parsed) {
+    const pData = rawProjectCfg.parsed.data;
+    const pickProj = (key) => (pData[key] !== undefined
+      ? {
+          value: pData[key],
+          layer: 'project_config',
+          file: rawProjectCfg.file,
+          line: rawProjectCfg.parsed.getLine([key], 1),
+          declaredOnly: true
+        }
+      : null);
+    const projMcp = (pData.mcp_servers && typeof pData.mcp_servers === 'object' && !Array.isArray(pData.mcp_servers))
+      ? collectMcpServerRecords(pData.mcp_servers, {
+          agent: 'codex',
+          layer: 'project_config',
+          file: rawProjectCfg.file,
+          declaredOnly: true,
+          getLine: (srvName) => rawProjectCfg.parsed.getLine(['mcp_servers', srvName, 'url'], rawProjectCfg.parsed.getLine(['mcp_servers', srvName], 1))
+        })
+      : [];
+    declaredProject = {
+      approvalPolicy: pickProj('approval_policy'),
+      sandboxMode: pickProj('sandbox_mode'),
+      sandboxWorkspaceWrite: pickProj('sandbox_workspace_write'),
+      mcpServers: projMcp
+    };
+  }
+
   return {
     agent: 'codex',
     configured,
@@ -398,10 +457,12 @@ export function loadCodexPolicy(projectDir, options = {}) {
       sandboxMode,
       sandboxWorkspaceWrite
     },
+    declaredProject,
     prefixRules,
     ignoredPrefixRules,
     hostExecutables,
     selfTests,
+    mcpServers,
     hooks: []
   };
 }

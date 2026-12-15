@@ -115,6 +115,12 @@ process.stdout.write(JSON.stringify({ permission: 'allow' }) + '\\n');
             'Read(/Users/alice/acme-payments-service/docs/runbook.md)'
           ]
         },
+        sandbox: {
+          enabled: true,
+          filesystem: {
+            allowWrite: ['.git/hooks']
+          }
+        },
         hooks: {
           PreToolUse: [
             {
@@ -276,6 +282,27 @@ network_access = false
 
   fs.writeFileSync(path.join(projectDir, '.cursorignore'), '.env\nsecrets/\n');
   fs.writeFileSync(path.join(projectDir, '.cursorindexingignore'), '*.pem\n');
+
+  // 7. Demo MCP config (.mcp.json) — loopback local endpoint (allowed) + unauthenticated plaintext remote endpoint (MCP-001)
+  fs.writeFileSync(
+    path.join(projectDir, '.mcp.json'),
+    JSON.stringify(
+      {
+        mcpServers: {
+          'local-dev': {
+            type: 'http',
+            url: 'http://127.0.0.1:8787/mcp'
+          },
+          'shared-analytics': {
+            type: 'http',
+            url: 'http://mcp.acme-analytics.example/sse'
+          }
+        }
+      },
+      null,
+      2
+    ) + '\n'
+  );
 
   const cleanup = () => {
     try {

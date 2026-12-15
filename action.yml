@@ -1,0 +1,78 @@
+name: 'policywhy — Agent Policy & Hook Auditor'
+description: 'Audit Claude Code, Codex CLI, and Cursor permissions, 23 silent traps, and declarative hook suites in CI.'
+author: 'xudukongju'
+
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  path:
+    description: 'Workspace directory to audit (default: repository root).'
+    required: false
+    default: '.'
+  fail-on:
+    description: 'Fail CI on traps at or above this severity (critical, high, medium, low, or none).'
+    required: false
+    default: 'high'
+  hook-suite:
+    description: 'Optional path to a declarative hook-suite JSON file (or "demo" for built-in demo).'
+    required: false
+    default: ''
+  hook-suite-run:
+    description: 'Execute registered local command hooks during hook-suite ("true" or "false").'
+    required: false
+    default: 'false'
+  include-user:
+    description: 'Also scan home-directory configs (~/.claude, ~/.codex, ~/.cursor).'
+    required: false
+    default: 'false'
+  demo:
+    description: 'Run against the built-in multi-agent demo sandbox.'
+    required: false
+    default: 'false'
+  step-summary:
+    description: 'Append redacted Markdown summary to GITHUB_STEP_SUMMARY.'
+    required: false
+    default: 'true'
+  report-out:
+    description: 'Optional new file path for standalone redacted zero-script HTML report.'
+    required: false
+    default: ''
+
+outputs:
+  findings-count:
+    description: 'Total number of silent traps detected.'
+    value: ${{ steps.policywhy.outputs.findings-count }}
+  critical-count:
+    description: 'Number of critical-severity traps detected.'
+    value: ${{ steps.policywhy.outputs.critical-count }}
+  high-count:
+    description: 'Number of high-severity traps detected.'
+    value: ${{ steps.policywhy.outputs.high-count }}
+  hook-suite-passed:
+    description: 'Number of passing hook-suite regression cases.'
+    value: ${{ steps.policywhy.outputs.hook-suite-passed }}
+  hook-suite-failed:
+    description: 'Number of failing hook-suite regression cases.'
+    value: ${{ steps.policywhy.outputs.hook-suite-failed }}
+  exit-code:
+    description: 'Gate exit code (0 when clean/passing, 1 when gate fails).'
+    value: ${{ steps.policywhy.outputs.exit-code }}
+
+runs:
+  using: 'composite'
+  steps:
+    - id: policywhy
+      shell: bash
+      env:
+        POLICYWHY_ACTION_PATH: ${{ github.action_path }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_HOOK_SUITE: ${{ inputs.hook-suite }}
+        INPUT_HOOK_SUITE_RUN: ${{ inputs.hook-suite-run }}
+        INPUT_INCLUDE_USER: ${{ inputs.include-user }}
+        INPUT_DEMO: ${{ inputs.demo }}
+        INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
+        INPUT_REPORT_OUT: ${{ inputs.report-out }}
+      run: node "${POLICYWHY_ACTION_PATH}/src/action-runner.mjs"

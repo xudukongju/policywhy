@@ -36,8 +36,43 @@ jobs:
           node ./bin/policywhy.mjs --version
           node ./bin/policywhy.mjs --help
           node ./bin/policywhy.mjs audit --demo --json > /dev/null
+          node ./bin/policywhy.mjs audit --demo --format md > /dev/null
           node ./bin/policywhy.mjs why "Write(.env)" --demo --json > /dev/null
+          node ./bin/policywhy.mjs why "Write(.env)" --demo --format md > /dev/null
+          set +e
+          HS_JSON="$(node ./bin/policywhy.mjs hook-suite --demo --json)"
+          HS_CODE=$?
+          set -e
+          test "$HS_CODE" -eq 1
+          HS_JSON="$HS_JSON" node -e '
+            const d = JSON.parse(process.env.HS_JSON);
+            if (d.summary.total !== 8 || d.summary.passed !== 5 || d.summary.failed !== 3 || d.summary.collapsedByBypassCount !== 1) {
+              console.error("Unexpected hook-suite --demo summary:", d.summary);
+              process.exit(1);
+            }
+          '
+          node ./bin/policywhy.mjs migrate --demo --from claude --to codex --format md > /dev/null
+          node ./bin/policywhy.mjs migrate --demo --from claude --to cursor --json > /dev/null
+          node ./bin/policywhy.mjs baseline --target claude --profile standard-dev > /dev/null
+          rm -f ./ci-report.html
           node ./bin/policywhy.mjs report --demo --out ./ci-report.html
           test -s ./ci-report.html
           rm -f ./ci-report.html
         shell: bash
+
+      - name: Composite Action smoke check
+        id: action_smoke
+        uses: ./
+        with:
+          demo: 'true'
+          fail-on: 'none'
+          step-summary: 'false'
+
+      - name: Verify Composite Action outputs
+        shell: bash
+        env:
+          FINDINGS: ${{ steps.action_smoke.outputs.findings-count }}
+          EXIT_CODE: ${{ steps.action_smoke.outputs.exit-code }}
+        run: |
+          test "${EXIT_CODE}" = "0"
+          test "${FINDINGS}" -ge 10

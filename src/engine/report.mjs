@@ -27,7 +27,7 @@ function decisionPill(cell) {
  * Generate a standalone, zero-<script>, HTML-escaped, redacted HTML audit report.
  *
  * @param {object} auditResult
- * @param {{ homeDir?: string, projectDir?: string }} [options]
+ * @param {{ homeDir?: string, projectDir?: string, hookSuite?: object | null, migration?: object | null }} [options]
  * @returns {{ html: string, stats: { bytes: number, trapCount: number, hookCount: number } }}
  */
 export function generateHtmlReport(auditResult, options = {}) {
@@ -44,6 +44,9 @@ export function generateHtmlReport(auditResult, options = {}) {
   const traps = auditResult.traps || [];
   const layers = auditResult.layers || [];
   const hooks = auditResult.hooks || [];
+  const mcpServers = auditResult.mcpServers || [];
+  const hookSuite = options.hookSuite || null;
+  const migration = options.migration || null;
 
   const matrixRows = matrix.map((row) => `
     <tr class="${row.hasGap ? 'row-gap' : ''}">
@@ -95,6 +98,91 @@ export function generateHtmlReport(auditResult, options = {}) {
       <td>${h.failClosed ? '<span class="pill pill-safe">fail-closed</span>' : '<span class="pill pill-warn">fail-open</span>'}</td>
       <td><code>${esc(h.file)}:${escapeHtml(String(h.line || 1))}</code><div class="sub"><code>${esc(h.command || '')}</code></div></td>
     </tr>`).join('\n');
+
+  const mcpSection = mcpServers.length === 0 ? '' : `
+    <section>
+      <h2>Discovered MCP Servers (${escapeHtml(String(mcpServers.length))})</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Server</th>
+            <th>Agent</th>
+            <th>Transport</th>
+            <th>Sanitized Endpoint</th>
+            <th>Auth Metadata</th>
+            <th>Source</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${mcpServers.map((m) => `
+          <tr>
+            <td><code>${esc(m.name)}</code></td>
+            <td><span class="agent-tag">${esc(m.agent)}</span></td>
+            <td><code>${esc(m.transport || 'unknown')}</code></td>
+            <td><code>${esc(m.url || '(stdio / local)')}</code></td>
+            <td>${m.isLoopback
+              ? '<span class="pill pill-safe">loopback</span>'
+              : m.hasAuth
+                ? `<span class="pill pill-safe">auth keys: ${esc((m.authKeys || []).join(', '))}</span>`
+                : '<span class="pill pill-danger">no auth ref</span>'}</td>
+            <td><code>${esc(m.file)}:${escapeHtml(String(m.line || 1))}</code></td>
+          </tr>`).join('\n')}
+        </tbody>
+      </table>
+    </section>`;
+
+  const hookSuiteSection = !hookSuite ? '' : `
+    <section>
+      <h2>Hook Regression Suite (${escapeHtml(String(hookSuite.summary?.passed || 0))}/${escapeHtml(String(hookSuite.summary?.total || 0))} Passed)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Status</th>
+            <th>Case</th>
+            <th>Mode</th>
+            <th>Action</th>
+            <th>Expected</th>
+            <th>Actual</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${(hookSuite.results || []).map((row) => `
+          <tr class="${row.passed ? '' : 'row-gap'}">
+            <td>${row.passed ? '<span class="pill pill-safe">PASS</span>' : '<span class="pill pill-danger">FAIL</span>'}</td>
+            <td><code>${esc(row.id)}</code><div class="sub">${esc(row.title)}</div></td>
+            <td><code>${esc(row.mode)}</code></td>
+            <td><code>${esc(row.action)}</code></td>
+            <td><code>${esc(row.expected?.decision || '-')}</code></td>
+            <td><code>${esc(row.actual?.decision || '-')}</code>${row.actual?.collapsedByBypass ? '<div class="sub">Collapsed ask -&gt; allow (#77212)</div>' : ''}</td>
+          </tr>`).join('\n')}
+        </tbody>
+      </table>
+    </section>`;
+
+  const migrationSection = !migration ? '' : `
+    <section>
+      <h2>Policy Migration Drift (${esc(migration.from)} -&gt; ${esc(migration.to)})</h2>
+      <p class="sub">Lossless: ${escapeHtml(String(migration.summary?.lossless || 0))} · Degraded: ${escapeHtml(String(migration.summary?.degraded || 0))} · Untranslatable: ${escapeHtml(String(migration.summary?.untranslatable || 0))}</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Status</th>
+            <th>Source Rule</th>
+            <th>Target Mapping</th>
+            <th>Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${(migration.mappings || []).map((m) => `
+          <tr class="${m.status === 'untranslatable' ? 'row-gap' : ''}">
+            <td><span class="pill ${m.status === 'lossless' ? 'pill-safe' : m.status === 'degraded' ? 'pill-warn' : 'pill-danger'}">${esc(m.status)}</span></td>
+            <td><code>${esc(m.source)}</code></td>
+            <td><code>${esc(m.target)}</code></td>
+            <td>${esc(m.notes || '')}</td>
+          </tr>`).join('\n')}
+        </tbody>
+      </table>
+    </section>`;
 
   const html = `<!doctype html>
 <html lang="en">
@@ -210,7 +298,7 @@ export function generateHtmlReport(auditResult, options = {}) {
 <body>
   <main>
     <header>
-      <div class="eyebrow">policywhy v${escapeHtml(auditResult.version || '0.1.1')} · Redacted Offline Policy Audit</div>
+      <div class="eyebrow">policywhy v${escapeHtml(auditResult.version || '0.2.0')} · Redacted Offline Policy Audit</div>
       <h1>Multi-Agent Permission &amp; Hook Audit</h1>
       <div class="meta">
         <span>Workspace: <code>${esc(auditResult.workspace?.projectDir || '<workspace>')}</code></span>
@@ -284,8 +372,11 @@ export function generateHtmlReport(auditResult, options = {}) {
         </tbody>
       </table>
     </section>
+    ${mcpSection}
+    ${hookSuiteSection}
+    ${migrationSection}
 
-    <footer>Generated offline by policywhy v${escapeHtml(auditResult.version || '0.1.1')} — zero scripts, redacted paths &amp; credentials.</footer>
+    <footer>Generated offline by policywhy v${escapeHtml(auditResult.version || '0.2.0')} — zero scripts, redacted paths &amp; credentials.</footer>
   </main>
 </body>
 </html>

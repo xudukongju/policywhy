@@ -3,7 +3,8 @@ const csrfToken = document.querySelector('meta[name="policywhy-token"]')?.conten
 const AGENT_META = {
   claude: { name: 'Claude Code', short: 'Claude' },
   codex: { name: 'Codex CLI', short: 'Codex' },
-  cursor: { name: 'Cursor', short: 'Cursor' }
+  cursor: { name: 'Cursor', short: 'Cursor' },
+  'cross-agent': { name: 'Cross-Agent', short: 'Cross' }
 };
 
 const state = {
@@ -205,7 +206,7 @@ function switchTab(tabName) {
 /* ==================== AUDIT & MATRIX VIEW ==================== */
 
 function renderWorkspaceHeader(audit) {
-  document.getElementById('app-version').textContent = `v${audit.version || '0.1.1'}`;
+  document.getElementById('app-version').textContent = `v${audit.version || '0.2.0'}`;
   const wsName = document.getElementById('workspace-name');
   wsName.textContent = audit.workspace?.projectName || 'workspace';
   wsName.title = audit.workspace?.projectDir || '';
@@ -619,7 +620,7 @@ function classifyWhyAgent(agentData) {
 }
 
 function isCriticalCaveat(text) {
-  return /CC-001|CDX-001|CDX-002|CDX-004|silently ignored|NEVER matches|disables both|ignored because/i.test(String(text));
+  return /CC-001|CC-011|CC-012|CC-013|CDX-001|CDX-002|CDX-004|CDX-005|MCP-001|silently ignored|NEVER matches|disables both|ignored because|silently collapses|silently auto-approved/i.test(String(text));
 }
 
 function renderRuleCard(rule, extraLabel = null, opts = null) {
@@ -1302,4 +1303,9 @@ function bindEvents() {
 }
 
 bindEvents();
-loadAudit();
+const initialHashTab = String(window.location.hash || '').replace(/^#/, '').toLowerCase();
+loadAudit().then(() => {
+  if (['audit', 'why', 'hooks'].includes(initialHashTab)) {
+    switchTab(initialHashTab);
+  }
+});

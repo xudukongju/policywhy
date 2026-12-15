@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { redactText } from '../utils/redact.mjs';
 
 export const CLAUDE_STDOUT_TRUNCATION_LIMIT = 10_000;
 /** Official Claude Code command hook default timeout is 600 seconds (hooks-official.md). */
@@ -122,6 +123,9 @@ export function buildOfficialHookPayload(hookRecord, options = {}) {
   const cwd = options.cwd ? path.resolve(options.cwd) : process.cwd();
   const agent = hookRecord.agent || 'claude';
   const event = hookRecord.event || 'PreToolUse';
+  const permissionMode = typeof options.permissionMode === 'string' && options.permissionMode.trim()
+    ? options.permissionMode.trim()
+    : 'default';
 
   let base;
   if (agent === 'claude') {
@@ -130,7 +134,7 @@ export function buildOfficialHookPayload(hookRecord, options = {}) {
       session_id: 'policywhy-dry-run-session',
       transcript_path: '/tmp/policywhy-dry-run-transcript.jsonl',
       cwd,
-      permission_mode: 'default',
+      permission_mode: permissionMode,
       hook_event_name: event
     };
 
@@ -241,10 +245,11 @@ export function buildOfficialHookPayload(hookRecord, options = {}) {
 function inspectHookStdoutJson(hookRecord, parsedJson) {
   const issues = [];
   let jsonDecision = null;
+  let jsonReason = null;
 
   if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
     issues.push('Hook stdout JSON is not a JSON object.');
-    return { issues, jsonDecision };
+    return { issues, jsonDecision, jsonReason };
   }
 
   if (hookRecord.agent === 'claude') {
@@ -269,8 +274,14 @@ function inspectHookStdoutJson(hookRecord, parsedJson) {
         if (typeof hso.permissionDecision === 'string') {
           jsonDecision = hso.permissionDecision;
         }
+        if (typeof hso.permissionDecisionReason === 'string' && hso.permissionDecisionReason.trim()) {
+          jsonReason = hso.permissionDecisionReason.trim();
+        }
       } else if (typeof parsedJson.decision === 'string') {
         jsonDecision = parsedJson.decision;
+      }
+      if (!jsonReason && typeof parsedJson.reason === 'string' && parsedJson.reason.trim()) {
+        jsonReason = parsedJson.reason.trim();
       }
     } else if (parsedJson.hookSpecificOutput && typeof parsedJson.hookSpecificOutput === 'object') {
       const hso = parsedJson.hookSpecificOutput;
@@ -280,8 +291,14 @@ function inspectHookStdoutJson(hookRecord, parsedJson) {
         );
       }
       if (typeof hso.permissionDecision === 'string') jsonDecision = hso.permissionDecision;
+      if (typeof hso.permissionDecisionReason === 'string' && hso.permissionDecisionReason.trim()) {
+        jsonReason = hso.permissionDecisionReason.trim();
+      }
     } else if (typeof parsedJson.decision === 'string') {
       jsonDecision = parsedJson.decision;
+    }
+    if (!jsonReason && typeof parsedJson.reason === 'string' && parsedJson.reason.trim()) {
+      jsonReason = parsedJson.reason.trim();
     }
   } else if (hookRecord.agent === 'cursor') {
     if ('hookSpecificOutput' in parsedJson) {
@@ -290,9 +307,15 @@ function inspectHookStdoutJson(hookRecord, parsedJson) {
     if (typeof parsedJson.permission === 'string') {
       jsonDecision = parsedJson.permission;
     }
+    for (const key of ['userMessage', 'agentMessage', 'reason']) {
+      if (typeof parsedJson[key] === 'string' && parsedJson[key].trim()) {
+        jsonReason = parsedJson[key].trim();
+        break;
+      }
+    }
   }
 
-  return { issues, jsonDecision };
+  return { issues, jsonDecision, jsonReason };
 }
 
 /**
@@ -392,8 +415,12 @@ export async function dryRunHook(hookRecord, options = {}) {
 
   const stdinPayload = buildOfficialHookPayload(hookRecord, {
     cwd,
+    permissionMode: options.permissionMode || undefined,
     customPayload: options.payload || null
   });
+  const effectivePermissionMode = typeof stdinPayload.permission_mode === 'string'
+    ? stdinPayload.permission_mode
+    : (options.permissionMode || 'default');
   const stdinText = JSON.stringify(stdinPayload);
   const sanitizedEnv = buildSanitizedEnv(options.sourceEnv || process.env);
 
@@ -511,6 +538,7 @@ export async function dryRunHook(hookRecord, options = {}) {
       let jsonParseError = null;
       let jsonSchemaIssues = [];
       let jsonDecision = null;
+      let jsonReason = null;
 
       if (timeoutCapped) {
         warnings.push(
@@ -526,6 +554,7 @@ export async function dryRunHook(hookRecord, options = {}) {
             const inspected = inspectHookStdoutJson(hookRecord, parsedJson);
             jsonSchemaIssues = inspected.issues;
             jsonDecision = inspected.jsonDecision;
+            jsonReason = inspected.jsonReason;
             for (const iss of jsonSchemaIssues) warnings.push(iss);
           } catch (err) {
             jsonParseError = err instanceof Error ? err.message : String(err);
@@ -550,13 +579,20 @@ export async function dryRunHook(hookRecord, options = {}) {
       let outcome;
       let effectiveAction;
       let exitSemantics;
+      let rawDecision = jsonDecision || null;
+      let explicitDecision = null;
+      let isPassthrough = false;
+      let hookFailed = false;
+      let collapsedByBypass = false;
 
       if (spawnError) {
+        hookFailed = true;
         outcome = failClosed ? 'block_on_error' : 'fail_open';
         effectiveAction = failClosed ? 'block' : 'allow';
         exitSemantics = `Spawn error (${spawnError.message}) -> ${failClosed ? 'blocked (fail-closed)' : 'fail-open (allowed)'}`;
         warnings.push(exitSemantics);
       } else if (timedOut) {
+        hookFailed = true;
         outcome = 'timeout';
         effectiveAction = failClosed ? 'block' : 'allow';
         exitSemantics = `Timed out after ${effectiveTimeoutMs}ms (configured ${configuredTimeoutSec}s${timeoutCapped ? ', capped for dry-run' : ''}) -> ${failClosed ? 'blocked (fail-closed)' : 'fail-open (allowed)'}`;
@@ -564,24 +600,52 @@ export async function dryRunHook(hookRecord, options = {}) {
       } else if (exitCode === 2) {
         outcome = 'block';
         effectiveAction = 'block';
-        exitSemantics = 'Exit code 2: explicit hook block (stderr/reason fed back to agent).';
+        rawDecision = 'deny';
+        explicitDecision = 'deny';
+        exitSemantics = 'Exit code 2: explicit hook block (stderr/reason fed back to agent; still blocks under bypassPermissions).';
       } else if (exitCode === 0) {
         if (jsonDecision === 'deny' || jsonDecision === 'block') {
           outcome = 'block_json';
           effectiveAction = 'block';
-          exitSemantics = `Exit code 0 with JSON decision "${jsonDecision}" -> blocked.`;
+          rawDecision = 'deny';
+          explicitDecision = 'deny';
+          exitSemantics = `Exit code 0 with JSON decision "${jsonDecision}" -> blocked (still enforced under bypassPermissions).`;
         } else if (jsonDecision === 'ask') {
-          outcome = 'ask_json';
-          effectiveAction = 'ask';
-          exitSemantics = 'Exit code 0 with JSON decision "ask" -> prompts user.';
+          rawDecision = 'ask';
+          explicitDecision = 'ask';
+          if (
+            hookRecord.agent === 'claude' &&
+            effectivePermissionMode === 'bypassPermissions' &&
+            (hookRecord.event === 'PreToolUse' || hookRecord.event === 'PermissionRequest')
+          ) {
+            outcome = 'ask_collapsed_to_allow';
+            effectiveAction = 'allow';
+            collapsedByBypass = true;
+            exitSemantics = 'Exit code 0 with JSON decision "ask" under permission_mode="bypassPermissions" -> SILENTLY AUTO-APPROVED (allow) per anthropics/claude-code#77212 (CC-011). Use "deny" or exit code 2 to block.';
+            warnings.push(exitSemantics);
+          } else {
+            outcome = 'ask_json';
+            effectiveAction = 'ask';
+            exitSemantics = 'Exit code 0 with JSON decision "ask" -> prompts user.';
+          }
+        } else if (jsonDecision === 'allow') {
+          outcome = 'allow';
+          effectiveAction = 'allow';
+          rawDecision = 'allow';
+          explicitDecision = 'allow';
+          exitSemantics = 'Exit code 0 with explicit JSON decision "allow" -> allowed.';
         } else {
           outcome = 'allow';
           effectiveAction = 'allow';
+          rawDecision = 'passthrough';
+          explicitDecision = null;
+          isPassthrough = true;
           exitSemantics = jsonSchemaIssues.length > 0
-            ? 'Exit code 0 with invalid JSON schema -> agent ignores decision and proceeds (allow).'
-            : 'Exit code 0 -> allow.';
+            ? 'Exit code 0 with invalid JSON schema -> agent ignores decision and proceeds (passthrough).'
+            : 'Exit code 0 without explicit decision -> passthrough.';
         }
       } else {
+        hookFailed = true;
         if (failClosed) {
           outcome = 'block_on_error';
           effectiveAction = 'block';
@@ -594,6 +658,11 @@ export async function dryRunHook(hookRecord, options = {}) {
         }
       }
 
+      const rawStderrReason = exitCode === 2 && stderr.trim() ? stderr.trim() : null;
+      const decisionReason = jsonReason
+        ? redactText(jsonReason, { projectDir: cwd })
+        : (rawStderrReason ? redactText(rawStderrReason, { projectDir: cwd }) : null);
+
       resolve({
         hookId: hookRecord.hookId,
         agent: hookRecord.agent,
@@ -604,6 +673,13 @@ export async function dryRunHook(hookRecord, options = {}) {
         line: hookRecord.line,
         command: hookRecord.command,
         failClosed,
+        permissionMode: effectivePermissionMode,
+        rawDecision,
+        explicitDecision,
+        isPassthrough,
+        hookFailed,
+        decisionReason,
+        collapsedByBypass,
         configuredTimeoutSec,
         effectiveTimeoutMs,
         timeoutCapped,

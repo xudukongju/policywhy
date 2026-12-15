@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseJsonWithLocations, getJsonNode, getJsonLine } from '../utils/json-locator.mjs';
 import { computeHookId } from '../utils/hook-id.mjs';
+import { collectMcpServerRecords } from '../utils/mcp-inspect.mjs';
 
 export const CURSOR_VALID_HOOK_EVENTS = new Set([
   'beforeShellExecution',
@@ -119,6 +120,8 @@ export function loadCursorPolicy(projectDir, options = {}) {
   const userCliPath = includeUser ? path.join(cursorHome, 'cli-config.json') : null;
   const projectHooksPath = path.join(absProject, '.cursor', 'hooks.json');
   const userHooksPath = includeUser ? path.join(cursorHome, 'hooks.json') : null;
+  const projectMcpPath = path.join(absProject, '.cursor', 'mcp.json');
+  const userMcpPath = includeUser ? path.join(cursorHome, 'mcp.json') : null;
   const cursorIgnorePath = path.join(absProject, '.cursorignore');
   const cursorIndexingIgnorePath = path.join(absProject, '.cursorindexingignore');
 
@@ -126,6 +129,7 @@ export function loadCursorPolicy(projectDir, options = {}) {
   const rules = { deny: [], allow: [] };
   const hooks = [];
   const invalidHookEvents = [];
+  const mcpServers = [];
 
   // 1. CLI permissions (project cli.json + user cli-config.json)
   const cliSources = [
@@ -287,6 +291,44 @@ export function loadCursorPolicy(projectDir, options = {}) {
     patternCount: cursorIndexingIgnore.patterns.length
   });
 
+  // 4. Cursor MCP config (.cursor/mcp.json & ~/.cursor/mcp.json) — loaded when present
+  const mcpSources = [
+    { layer: 'project_mcp', label: 'Project Cursor MCP (.cursor/mcp.json)', rank: 1, scope: 'project', file: projectMcpPath },
+    { layer: 'user_mcp', label: 'User Cursor MCP (~/.cursor/mcp.json)', rank: 2, scope: 'user', file: userMcpPath }
+  ];
+  for (const src of mcpSources) {
+    if (!src.file || !fs.existsSync(src.file)) continue;
+    const res = readJsonFileSafe(src.file);
+    let serverCount = 0;
+    if (res.status === 'loaded' && res.data) {
+      const srvMap = res.data.mcpServers && typeof res.data.mcpServers === 'object' && !Array.isArray(res.data.mcpServers)
+        ? res.data.mcpServers
+        : null;
+      if (srvMap) {
+        const recs = collectMcpServerRecords(srvMap, {
+          agent: 'cursor',
+          layer: src.layer,
+          file: src.file,
+          getLine: (srvName) => getJsonLine(res.ast, ['mcpServers', srvName], 1)
+        });
+        mcpServers.push(...recs);
+        serverCount = recs.length;
+      }
+    }
+    layers.push({
+      agent: 'cursor',
+      layer: src.layer,
+      label: src.label,
+      rank: src.rank,
+      scope: src.scope,
+      file: src.file,
+      status: res.status,
+      active: res.status === 'loaded',
+      error: res.error,
+      mcpServerCount: serverCount
+    });
+  }
+
   const configured = layers.some((l) => l.active);
 
   return {
@@ -296,6 +338,7 @@ export function loadCursorPolicy(projectDir, options = {}) {
     rules,
     hooks,
     invalidHookEvents,
+    mcpServers,
     cursorIgnore,
     cursorIndexingIgnore
   };

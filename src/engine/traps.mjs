@@ -1,5 +1,5 @@
 /**
- * 18 Silent Trap Detectors + 11-Probe Cross-Agent Protection Matrix.
+ * 23 Silent Trap Detectors + 11-Probe Cross-Agent Protection Matrix.
  *
  * Trap catalog:
  *   CC-001  Claude dead path rules: Write(path), Glob(path), Grep(path) never match at runtime
@@ -12,13 +12,18 @@
  *   CC-008  Claude Hook script stdout JSON schema / nesting misuse
  *   CC-009  Claude cross-tool Bash bypass of sensitive Read/Edit deny rules (#87971, #16561)
  *   CC-010  Claude cross-platform / Git Bash path syntax & compound cd mismatch on Read/Edit rules (#91650)
+ *   CC-011  Claude bypassPermissions silently collapses PreToolUse/PermissionRequest "ask" hooks to allow (#77212)
+ *   CC-012  Claude broad allow / PreToolUse allow combined with sandbox bypass (dangerouslyDisableSandbox / disabled sandbox, #51798)
+ *   CC-013  Claude sandbox allowWrite conflicts with denyWithinAllow or built-in protected paths (.git/hooks, #61909)
  *   CDX-001 Project .codex/ silently ignored because directory is not trusted in ~/.codex/config.toml
  *   CDX-002 Codex approval_policy="never" + sandbox_mode="danger-full-access" zero guardrails
  *   CDX-003 Codex .rules match/not_match self-test failure, empty pattern, or dead/shadowed prefix_rule
  *   CDX-004 Codex config.toml TOML parse error (duplicate key/table or syntax error rejects entire file)
+ *   CDX-005 Codex unattended full-access blast-radius alert (approval_policy="never" + sandbox_mode="danger-full-access", #59060)
  *   CUR-001 Cursor hooks.json uses Claude PascalCase event names (e.g. PreToolUse)
  *   CUR-002 Cursor broad short-substring matcher / missing failClosed / .cursorindexingignore security misuse
  *   CUR-003 Cursor cross-tool Shell bypass of sensitive Read deny / .cursorignore rules
+ *   MCP-001 Wildcard MCP tool allow (mcp__* / Mcp(*)) and plaintext HTTP or unauthenticated remote MCP server URLs
  *   CROSS-001 Cross-Agent protection gap across the 11 standard high-risk probes
  */
 
@@ -26,6 +31,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { evaluateWhy, testMatcherRegexDetailed } from './evaluator.mjs';
+import { detectV02Traps, resolveHookScriptTarget } from './traps-v2.mjs';
+export { resolveHookScriptTarget };
 import { CLAUDE_DEAD_PATH_REPLACEMENT } from '../loaders/claude.mjs';
 import {
   extractShellCommandHead,
@@ -60,7 +67,6 @@ const SENSITIVE_SEGMENT_RE = /(?:^|\/)(?:\.env(?:\.[^/]+)?|\.ssh|\.aws|\.gnupg|s
 const ABS_MACHINE_PATH_RE = /(?:\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+|[A-Za-z]:\\Users\\[^\\\s"'`]+)/;
 const SINGLE_SLASH_ROOT_LOOKALIKE_RE = /^\/(?:etc|var|tmp|usr|opt|root|Users|home|mnt|private|[a-z])(?:\/|$)/;
 const WINDOWS_DRIVE_OR_BACKSLASH_RE = /(?:^[A-Za-z]:[\\/]|\\)/;
-const INTERPRETER_BINARIES = new Set(['node', 'python', 'python3', 'bash', 'sh', 'zsh', 'ruby', 'perl', 'tsx', 'deno', 'bun', 'env']);
 
 /**
  * Return true if a file/path rule specifier targets sensitive files or directories
@@ -150,70 +156,6 @@ function buildRepresentativeShellReads(samplePath) {
     `perl -pe '' ${samplePath}`,
     `ruby -e "puts File.read('${samplePath}')"`
   ];
-}
-
-/**
- * Extract a local script file path from a hook command string if present.
- * Returns `{ scriptPath, directExecution }` where `directExecution` is true when invoked without an interpreter.
- * @param {string|null} command
- * @param {string} projectDir
- */
-export function resolveHookScriptTarget(command, projectDir) {
-  if (!command || typeof command !== 'string') return null;
-  const trimmed = command.trim();
-  if (!trimmed) return null;
-
-  // Tokenize first few tokens cleanly (respecting simple quotes)
-  const tokens = [];
-  const re = /"([^"]+)"|'([^']+)'|(\S+)/g;
-  let m;
-  while ((m = re.exec(trimmed)) !== null) {
-    tokens.push(m[1] ?? m[2] ?? m[3]);
-    if (tokens.length >= 6) break;
-  }
-  if (tokens.length === 0) return null;
-
-  // Skip leading env assignments like FOO=1
-  let idx = 0;
-  while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx++;
-  if (idx >= tokens.length) return null;
-
-  const first = tokens[idx];
-  const baseFirst = path.basename(first);
-
-  const expandVars = (p) => p
-    .replace(/\$CLAUDE_PROJECT_DIR\b|\$\{CLAUDE_PROJECT_DIR\}/g, projectDir)
-    .replace(/\$CURSOR_PROJECT_DIR\b|\$\{CURSOR_PROJECT_DIR\}/g, projectDir);
-
-  if (INTERPRETER_BINARIES.has(baseFirst)) {
-    // Handle `env node script.mjs`
-    if (baseFirst === 'env' && idx + 1 < tokens.length) {
-      idx += 1;
-    }
-    // Find first non-flag arg
-    let argIdx = idx + 1;
-    while (argIdx < tokens.length && tokens[argIdx].startsWith('-')) {
-      // Inline code flags like `-c`, `-e`, `--eval` have no script file
-      if (tokens[argIdx] === '-c' || tokens[argIdx] === '-e' || tokens[argIdx] === '--eval') {
-        return null;
-      }
-      argIdx += 1;
-    }
-    if (argIdx >= tokens.length) return null;
-    const rawTarget = expandVars(tokens[argIdx]);
-    if (rawTarget.startsWith('http://') || rawTarget.startsWith('https://')) return null;
-    const resolved = path.isAbsolute(rawTarget) ? rawTarget : path.resolve(projectDir, rawTarget);
-    return { scriptPath: resolved, rawTarget, directExecution: false };
-  }
-
-  // Direct script invocation (e.g. `./.claude/hooks/guard.sh` or `/abs/path/hook.sh`)
-  const expandedFirst = expandVars(first);
-  if (expandedFirst.includes('/') || expandedFirst.includes('\\') || expandedFirst.startsWith('.')) {
-    const resolved = path.isAbsolute(expandedFirst) ? expandedFirst : path.resolve(projectDir, expandedFirst);
-    return { scriptPath: resolved, rawTarget: expandedFirst, directExecution: true };
-  }
-
-  return null;
 }
 
 function isGitTracked(projectDir, relPath) {
@@ -319,7 +261,7 @@ export function buildCrossAgentMatrix(policies) {
 }
 
 /**
- * Run all 18 silent trap detectors across Claude Code, Codex CLI, and Cursor.
+ * Run all 23 silent trap detectors across Claude Code, Codex CLI, Cursor, and MCP configs.
  *
  * @param {string} projectDir
  * @param {{ claude: object, codex: object, cursor: object }} policies
@@ -837,21 +779,22 @@ export function detectTraps(projectDir, policies) {
     });
   }
 
-  // --- CDX-002: approval_policy="never" + sandbox_mode="danger-full-access" ---
+  // --- CDX-002 (covers openai/codex#59060 / relatedIds: ["CDX-005"] without double-counting) ---
   const codexApproval = codex.settings?.approvalPolicy;
   const codexSandbox = codex.settings?.sandboxMode;
   if (codexApproval?.value === 'never' && codexSandbox?.value === 'danger-full-access') {
     traps.push({
       id: 'CDX-002',
+      relatedIds: ['CDX-005'],
       agent: 'codex',
       severity: 'critical',
-      title: 'Codex CLI has zero guardrails: approval_policy="never" + sandbox_mode="danger-full-access"',
+      title: 'Codex CLI has zero guardrails: approval_policy="never" + sandbox_mode="danger-full-access" (openai/codex#59060)',
       file: codexSandbox.file,
       line: codexSandbox.line,
       layer: codexSandbox.layer,
       evidence: `approval_policy="never" (L${codexApproval.line}) + sandbox_mode="danger-full-access" (L${codexSandbox.line})`,
-      explanation: 'Combining approval_policy="never" with sandbox_mode="danger-full-access" disables both interactive approval and filesystem/network sandboxing.',
-      fix: 'Use sandbox_mode="workspace-write" (or "read-only") and/or approval_policy="on-request" with targeted .rules.'
+      explanation: 'Combining approval_policy="never" with sandbox_mode="danger-full-access" disables both interactive approval and OS filesystem/network sandboxing, exposing host systemd units, containers, and volumes to destructive commands (openai/codex#59060).',
+      fix: 'Converge to approval_policy="on-request", sandbox_mode="workspace-write" with [sandbox_workspace_write] network_access=false (or "read-only"), and add forbidden prefix_rule entries for rm -rf, systemctl, docker, reboot, and kubectl delete in .codex/rules/*.rules.'
     });
   }
 
@@ -1092,6 +1035,15 @@ export function detectTraps(projectDir, policies) {
       });
     }
   }
+
+  // --- v0.2.0 Silent Trap Pack: CC-011, CC-012, CC-013, CDX-005, MCP-001 ---
+  traps.push(
+    ...detectV02Traps(absProject, policies, {
+      bypassModeActive,
+      autoModeActive,
+      resolveHookScriptTarget
+    })
+  );
 
   // --- CROSS-001: Cross-Agent protection gap across the standard high-risk probes ---
   const matrix = buildCrossAgentMatrix(policies);

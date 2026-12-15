@@ -124,7 +124,7 @@ export function parseToml(source) {
       advance();
       return;
     }
-    throw new TomlParseError(`Unexpected character "${peek()}" at end of line`, line, col);
+    throw new TomlParseError('Unexpected trailing character at end of line', line, col);
   }
 
   function parseEscape() {
@@ -141,18 +141,18 @@ export function parseToml(source) {
         let hex = '';
         for (let i = 0; i < 4; i++) hex += advance();
         const cp = parseInt(hex, 16);
-        if (Number.isNaN(cp)) throw new TomlParseError(`Invalid \\u escape "${hex}"`, line, col);
+        if (Number.isNaN(cp)) throw new TomlParseError('Invalid \\u escape sequence', line, col);
         return String.fromCodePoint(cp);
       }
       case 'U': {
         let hex = '';
         for (let i = 0; i < 8; i++) hex += advance();
         const cp = parseInt(hex, 16);
-        if (Number.isNaN(cp)) throw new TomlParseError(`Invalid \\U escape "${hex}"`, line, col);
+        if (Number.isNaN(cp)) throw new TomlParseError('Invalid \\U escape sequence', line, col);
         return String.fromCodePoint(cp);
       }
       default:
-        throw new TomlParseError(`Unknown escape sequence "\\${esc}"`, line, col);
+        throw new TomlParseError('Unknown escape sequence', line, col);
     }
   }
 
@@ -245,7 +245,7 @@ export function parseToml(source) {
       key += advance();
     }
     if (!key) {
-      throw new TomlParseError(`Expected key segment, got "${peek()}"`, line, col);
+      throw new TomlParseError('Expected key segment', line, col);
     }
     return key;
   }
@@ -362,7 +362,7 @@ export function parseToml(source) {
     if (/^[+-]?\d+$/.test(cleaned)) return Number(cleaned);
     if (/^[+-]?(?:\d+\.\d*|\d*\.\d+|\d+)(?:[eE][+-]?\d+)?$/.test(cleaned)) return Number(cleaned);
 
-    throw new TomlParseError(`Invalid scalar token "${raw}"`, startLine, startCol);
+    throw new TomlParseError('Invalid scalar value (expected quoted string, number, boolean, or date)', startLine, startCol);
   }
 
   function parseValue(valPath = null) {
@@ -524,7 +524,7 @@ export function parseToml(source) {
     const segs = parseDottedKey();
     skipHorizontalWs();
     if (peek() !== '=') {
-      throw new TomlParseError(`Expected "=" after key "${segs.join('.')}"`, line, col);
+      throw new TomlParseError('Expected "=" after key', line, col);
     }
     advance();
     skipHorizontalWs();
